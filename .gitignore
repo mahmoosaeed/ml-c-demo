@@ -1,0 +1,10 @@
+ml_foundations
+xor_mlp
+mlp_softmax
+mlp_adam
+micro_attention
+mini_gpt
+gpt_engine
+*.o
+*.out
+*.bin
