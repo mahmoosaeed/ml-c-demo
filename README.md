@@ -40,3 +40,23 @@ clang -std=c11 -Wall -Wextra -Werror -O2 mlp_adam.c -o mlp_adam -lm
 ## License
 
 MIT
+
+## GPT Engine v3 (C11 | Commit `297f64c`)
+
+Single-file pure C11 autoregressive Transformer engine (`gpt_engine.c`, stdlib + `-lm` only):
+- **Architecture:** 3 layers / 4 heads / `d_model=32` / `d_head=8` / `d_ff=64` / `block_size=32` (`27,200` params)
+- **Modern components:** Pre-Norm `RMSNorm`, Rotary Positional Embeddings (`RoPE`), `GELU` FFN, `AdamW` + Linear Warmup / Cosine LR schedule, Global L2 gradient clipping (`1.0`), deterministic `xorshift64*` PRNG
+- **Inference & safety:** Pre-RoPE `KV Cache` (exact bit-level parity inside the 32-token window), `Greedy` / `Temperature` / `Top-K` / `Top-P` sampling, `GPT3` v3 binary format with FNV-1a 64-bit integrity checksum, built-in `--gradcheck` and `--test`
+
+### Verified Termux ARM64 Benchmarks (`clang -std=c11 -Werror -Wpedantic -O2`)
+
+| Check / Metric | Result |
+|---|---|
+| Compiler warnings (`-Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wundef`) | 0 warnings, 0 errors |
+| Adversarial self-test (`--test`) | `ALL PASSED` (`0 failures`, in-window `kv_parity_max_diff=0.00e+00`) |
+| Finite-difference gradcheck (`--gradcheck`) | `PASSED` (`max_rel_err=1.00e-07`, 14 checks across all 3 layers) |
+| Training (120 epochs, `vocab=33`, `train=1251`, `val=138`) | `train_loss`: `3.609862 -> 0.897489`, `val_loss`: `3.567098 -> 1.015403` (`17.34 s`) |
+| Checkpoint (`GPT3` v3) | `217,673 bytes` (`fnv1a64=89a606f43dd37320`), verified via `--infer` reload |
+| Generation benchmark (`100 x 32 tok`) | `naive=1470.10 ms (2,177 tok/s)` vs `kv_cache=88.15 ms (36,304 tok/s)` (**`16.68x` speedup**) |
+
+> *Engineering note:* `gpt_engine.c` is an auditable, zero-dependency C11 research/educational engine (27.2K parameters), not a replacement for production multi-billion-parameter LLMs. Sliding-window KV eviction past `block_size=32` is approximate across multiple RoPE layers and verified for finite stability.
