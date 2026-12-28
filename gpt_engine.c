@@ -21,6 +21,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include <ctype.h>
 #include <errno.h>
 #include <float.h>
 #include <limits.h>
@@ -112,7 +113,7 @@ static double wall_ms(void) {
 }
 
 static bool parse_int_strict(const char *s, int min_v, int max_v, int *out) {
-    if (!s || !*s || !out) return false;
+    if (!s || !*s || !out || isspace((unsigned char)s[0])) return false;
     errno = 0;
     char *end = NULL;
     long v = strtol(s, &end, 10);
@@ -122,7 +123,7 @@ static bool parse_int_strict(const char *s, int min_v, int max_v, int *out) {
 }
 
 static bool parse_double_strict(const char *s, double min_v, double max_v, double *out) {
-    if (!s || !*s || !out) return false;
+    if (!s || !*s || !out || isspace((unsigned char)s[0])) return false;
     errno = 0;
     char *end = NULL;
     double v = strtod(s, &end);
@@ -132,8 +133,8 @@ static bool parse_double_strict(const char *s, double min_v, double max_v, doubl
 }
 
 static bool parse_u64_strict(const char *s, uint64_t *out) {
-    if (!s || !*s || !out) return false;
-    if (s[0] == '-') return false;
+    if (!s || !*s || !out || isspace((unsigned char)s[0])) return false;
+    if (s[0] == '-' || s[0] == '+') return false;
     errno = 0;
     char *end = NULL;
     unsigned long long v = strtoull(s, &end, 10);
@@ -283,6 +284,7 @@ static double gelu_bwd(double x) {
 }
 
 static void softmax_vec(const double *in, double *out, int n) {
+    if (n <= 0) return;
     double max_v = in[0];
     for (int i = 1; i < n; ++i) {
         if (in[i] > max_v) max_v = in[i];
@@ -293,7 +295,12 @@ static void softmax_vec(const double *in, double *out, int n) {
         out[i] = e;
         sum += e;
     }
-    double inv = (sum > 0.0) ? (1.0 / sum) : 0.0;
+    if (!(sum > 0.0) || !isfinite(sum)) {
+        double uni = 1.0 / (double)n;
+        for (int i = 0; i < n; ++i) out[i] = uni;
+        return;
+    }
+    double inv = 1.0 / sum;
     for (int i = 0; i < n; ++i) out[i] *= inv;
 }
 
@@ -857,8 +864,41 @@ static uint64_t model_checksum(const GPTModel *m) {
     return h;
 }
 
+static bool array_all_finite(const double *a, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        if (!isfinite(a[i])) return false;
+    }
+    return true;
+}
+
+static bool vocab_is_unique(const GPTModel *m) {
+    if (!m || m->vocab_size < 2 || m->vocab_size > MAX_VOCAB) return false;
+    bool seen[256] = {false};
+    for (int i = 0; i < m->vocab_size; ++i) {
+        unsigned char c = m->vocab[i];
+        if (seen[c]) return false;
+        seen[c] = true;
+    }
+    return true;
+}
+
+static bool model_weights_finite(const GPTModel *m) {
+    if (!m || m->vocab_size < 2 || m->vocab_size > MAX_VOCAB) return false;
+    size_t v = (size_t)m->vocab_size;
+    if (!array_all_finite(m->tok_emb, v * D_MODEL)) return false;
+    for (int l = 0; l < N_LAYER; ++l) {
+        const Block *b = &m->blocks[l];
+        if (!array_all_finite(b->g_attn, D_MODEL) || !array_all_finite(b->wq, D_MODEL * D_MODEL)
+            || !array_all_finite(b->wk, D_MODEL * D_MODEL) || !array_all_finite(b->wv, D_MODEL * D_MODEL)
+            || !array_all_finite(b->wo, D_MODEL * D_MODEL) || !array_all_finite(b->g_ffn, D_MODEL)
+            || !array_all_finite(b->w1, D_FF * D_MODEL) || !array_all_finite(b->b1, D_FF)
+            || !array_all_finite(b->w2, D_MODEL * D_FF) || !array_all_finite(b->b2, D_MODEL)) return false;
+    }
+    return array_all_finite(m->g_final, D_MODEL) && array_all_finite(m->lm_head, v * D_MODEL);
+}
+
 static bool save_gpt(const char *path, const GPTModel *m, uint64_t *ck_out, size_t *bytes_out) {
-    if (!path || !m || m->vocab_size < 2 || m->vocab_size > MAX_VOCAB) return false;
+    if (!path || !m || !vocab_is_unique(m) || !model_weights_finite(m)) return false;
     FILE *fp = fopen(path, "wb");
     if (!fp) return false;
 
@@ -883,7 +923,8 @@ static bool save_gpt(const char *path, const GPTModel *m, uint64_t *ck_out, size
            && (fwrite(m->g_final, sizeof(double), D_MODEL, fp) == D_MODEL)
            && (fwrite(m->lm_head, sizeof(double), v * D_MODEL, fp) == v * D_MODEL);
 
-    long pos = ftell(fp);
+    if (ok && fflush(fp) != 0) ok = false;
+    long pos = ok ? ftell(fp) : -1L;
     if (fclose(fp) != 0) ok = false;
     if (!ok || pos <= 0) return false;
     if (ck_out) *ck_out = ck;
@@ -922,12 +963,13 @@ static bool load_gpt(const char *path, GPTModel *m, uint64_t *ck_out) {
 
     /* Reject trailing bytes */
     unsigned char extra = 0;
-    if (ok && fread(&extra, 1, 1, fp) != 0) ok = false;
+    if (ok && (fread(&extra, 1, 1, fp) != 0 || !feof(fp) || ferror(fp))) ok = false;
     fclose(fp);
     if (!ok) return false;
 
     uint64_t ck = model_checksum(m);
     if (ck != hdr.checksum) return false;
+    if (!vocab_is_unique(m) || !model_weights_finite(m)) return false;
     if (ck_out) *ck_out = ck;
     return true;
 }
@@ -950,7 +992,8 @@ static int cmp_prob_desc(const void *a, const void *b) {
 
 static int sample_token(const double *logits, int vocab_size,
                         double temp, int top_k, double top_p, Rng *rng) {
-    if (temp <= 1e-6) {
+    if (!logits || vocab_size <= 0) return 0;
+    if (temp <= 1e-6 || !isfinite(temp)) {
         int best = 0;
         for (int i = 1; i < vocab_size; ++i) {
             if (logits[i] > logits[best]) best = i;
@@ -980,6 +1023,7 @@ static int sample_token(const double *logits, int vocab_size,
     }
     if (keep < 1) keep = 1;
 
+    if (!(cum > 0.0) || !isfinite(cum)) return pairs[0].id;
     double r = rng_uniform(rng) * cum;
     double acc = 0.0;
     for (int i = 0; i < keep; ++i) {
@@ -1008,8 +1052,9 @@ static bool load_corpus(const char *path, unsigned char **buf_out, size_t *len_o
         return false;
     }
     size_t n = fread(buf, 1, MAX_CORPUS, fp);
+    bool read_err = (ferror(fp) != 0);
     fclose(fp);
-    if (n < 4) {
+    if (read_err || n < 4) {
         free(buf);
         return false;
     }
@@ -1042,6 +1087,7 @@ static int generate_kv(const GPTModel *m, const RopeTable *rt,
                        const char *prompt, int gen_len,
                        double temp, int top_k, double top_p, uint64_t seed,
                        int *out_tokens, int max_out) {
+    if (!m || !rt || !prompt || !out_tokens || max_out <= 0) return 0;
     KVCache *kv = calloc(1, sizeof(*kv));
     if (!kv) return 0;
     kv_cache_reset(kv);
@@ -1102,7 +1148,7 @@ static int generate_naive(const GPTModel *m, const RopeTable *rt,
     if (count == 0) {
         ctx[0] = 0;
         ctx_len = 1;
-        out_tokens[count++] = 0;
+        if (count < max_out) out_tokens[count++] = 0;
     }
 
     double logits[MAX_VOCAB];
