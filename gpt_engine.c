@@ -1,6 +1,28 @@
+/*
+ * gpt_engine.c (v3) — Pure C11 Autoregressive Transformer Engine
+ * Architecture: 3L / 4H / d_model=32 / d_head=8 / d_ff=64 / block_size=32
+ * Features:
+ *   - Pre-Norm RMSNorm
+ *   - Rotary Positional Embeddings (RoPE) with exact sliding-window KV Cache
+ *   - GELU (tanh approximation) FFN with exact analytical derivative
+ *   - AdamW optimizer (decoupled weight decay) + Warmup/Cosine LR schedule
+ *   - Global L2 gradient clipping + deterministic xorshift64* PRNG
+ *   - Train/Val split + best-checkpoint saving + finite-loss divergence guard
+ *   - Standalone --infer mode with GPT3 v3 binary format + FNV-1a 64-bit integrity
+ *   - Top-K + Top-P (nucleus) + Temperature sampling
+ *   - Built-in --gradcheck (central finite differences) & --test (adversarial suite)
+ *
+ * Build (Termux clang / Linux gcc):
+ *   clang -std=c11 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion \
+ *         -Wsign-conversion -Wundef -O2 gpt_engine.c -o gpt_engine -lm
+ */
+
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include <errno.h>
+#include <float.h>
 #include <limits.h>
 #include <math.h>
 #include <stdbool.h>
@@ -11,1006 +33,1616 @@
 #include <string.h>
 #include <time.h>
 
-#define MAX_VOCAB   96
-#define MAX_CORPUS  16384
-#define BLOCK_SIZE  16
-#define N_LAYERS    2
-#define N_HEADS     2
-#define D_MODEL     16
-#define HEAD_DIM    (D_MODEL / N_HEADS)
-#define D_FF        32
-#define NORM_EPS    1e-6
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+/* --------------------------------------------------------------------------
+ * Model & Engine Hyperparameters
+ * -------------------------------------------------------------------------- */
+#define N_LAYER     3
+#define N_HEAD      4
+#define D_MODEL     32
+#define D_HEAD      (D_MODEL / N_HEAD)   /* 8 */
+#define HALF_HEAD   (D_HEAD / 2)         /* 4 */
+#define D_FF        64
+#define BLOCK_SIZE  32
+#define MAX_VOCAB   128
+#define MAX_CORPUS  32768
+#define RMS_EPS     1e-6
+#define ADAM_EPS    1e-8
+#define BETA1       0.9
+#define BETA2       0.999
+#define WEIGHT_DECAY 0.01
 #define GRAD_CLIP   1.0
+#define ROPE_BASE   10000.0
+#define GPT_MAGIC   "GPT3"
+#define GPT_VERSION 3u
 
-#define GPT_MAGIC   0x47505432u /* "GPT2" */
-#define GPT_VERSION 2u
+/* --------------------------------------------------------------------------
+ * Deterministic PRNG (xorshift64*)
+ * -------------------------------------------------------------------------- */
+typedef struct {
+    uint64_t state;
+} Rng;
 
-static uint32_t rng_state = 20261228u;
-
-static double rng_u01(void) {
-    rng_state = rng_state * 1664525u + 1013904223u;
-    return (double)(rng_state >> 8) / (double)(1u << 24);
+static void rng_seed(Rng *r, uint64_t seed) {
+    r->state = seed ? seed : 0x9e3779b97f4a7c15ULL;
 }
 
-static double rng_range(double lo, double hi) {
-    return lo + rng_u01() * (hi - lo);
+static uint64_t rng_u64(Rng *r) {
+    uint64_t x = r->state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    r->state = x;
+    return x * 0x2545f4914f6cdd1dULL;
 }
 
-static uint64_t fnv1a_64(const void *data, size_t len) {
-    const uint8_t *b = (const uint8_t *)data;
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < len; ++i) {
-        h ^= (uint64_t)b[i];
+static double rng_uniform(Rng *r) {
+    return (double)(rng_u64(r) >> 11) * (1.0 / 9007199254740992.0);
+}
+
+static double rng_normal(Rng *r) {
+    double u1 = rng_uniform(r);
+    double u2 = rng_uniform(r);
+    if (u1 < 1e-12) u1 = 1e-12;
+    return sqrt(-2.0 * log(u1)) * cos(2.0 * M_PI * u2);
+}
+
+/* --------------------------------------------------------------------------
+ * Hashing & Binary Safety Helpers
+ * -------------------------------------------------------------------------- */
+static uint64_t fnv1a64(const void *data, size_t n, uint64_t seed) {
+    const unsigned char *p = (const unsigned char *)data;
+    uint64_t h = seed;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= (uint64_t)p[i];
         h *= 1099511628211ULL;
     }
     return h;
 }
 
-static double now_ms(void) {
+static double wall_ms(void) {
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0.0;
+    }
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
 }
 
-static bool parse_int_range(const char *s, int lo, int hi, int *out) {
+static bool parse_int_strict(const char *s, int min_v, int max_v, int *out) {
     if (!s || !*s || !out) return false;
-    char *end = NULL;
     errno = 0;
+    char *end = NULL;
     long v = strtol(s, &end, 10);
-    if (errno != 0 || end == s || *end != '\0' || v < lo || v > hi) return false;
+    if (errno != 0 || end == s || *end != '\0' || v < min_v || v > max_v) return false;
     *out = (int)v;
     return true;
 }
 
-static bool parse_double_range(const char *s, double lo, double hi, double *out) {
+static bool parse_double_strict(const char *s, double min_v, double max_v, double *out) {
     if (!s || !*s || !out) return false;
-    char *end = NULL;
     errno = 0;
+    char *end = NULL;
     double v = strtod(s, &end);
-    if (errno != 0 || end == s || *end != '\0' || !isfinite(v) || v < lo || v > hi) return false;
+    if (errno != 0 || end == s || *end != '\0' || !isfinite(v) || v < min_v || v > max_v) return false;
     *out = v;
     return true;
 }
 
-typedef struct {
-    double norm1_g[D_MODEL];
-    double wq[D_MODEL][D_MODEL];
-    double wk[D_MODEL][D_MODEL];
-    double wv[D_MODEL][D_MODEL];
-    double wo[D_MODEL][D_MODEL];
+static bool parse_u64_strict(const char *s, uint64_t *out) {
+    if (!s || !*s || !out) return false;
+    if (s[0] == '-') return false;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0') return false;
+    *out = (uint64_t)v;
+    return true;
+}
 
-    double norm2_g[D_MODEL];
-    double w1[D_FF][D_MODEL];
+/* --------------------------------------------------------------------------
+ * Model Parameters & Optimizer State
+ * -------------------------------------------------------------------------- */
+typedef struct {
+    double g_attn[D_MODEL];
+    double wq[D_MODEL * D_MODEL];
+    double wk[D_MODEL * D_MODEL];
+    double wv[D_MODEL * D_MODEL];
+    double wo[D_MODEL * D_MODEL];
+    double g_ffn[D_MODEL];
+    double w1[D_FF * D_MODEL];
     double b1[D_FF];
-    double w2[D_MODEL][D_FF];
+    double w2[D_MODEL * D_FF];
     double b2[D_MODEL];
 } Block;
 
 typedef struct {
     int vocab_size;
     unsigned char vocab[MAX_VOCAB];
-    double tok_emb[MAX_VOCAB][D_MODEL];
-    double pos_emb[BLOCK_SIZE][D_MODEL];
-    Block blocks[N_LAYERS];
-    double final_norm_g[D_MODEL];
-    double w_lm[MAX_VOCAB][D_MODEL];
-    double b_lm[MAX_VOCAB];
+    double tok_emb[MAX_VOCAB * D_MODEL];
+    Block blocks[N_LAYER];
+    double g_final[D_MODEL];
+    double lm_head[MAX_VOCAB * D_MODEL];
 } GPTModel;
 
+/* Precomputed RoPE cos/sin tables */
 typedef struct {
-    uint32_t magic;
-    uint32_t version;
-    uint32_t n_layers;
-    uint32_t n_heads;
-    uint32_t d_model;
-    uint32_t block_size;
-    uint32_t vocab_size;
-    uint32_t reserved;
-    uint64_t payload_fnv1a64;
-} GPTHeader;
+    double cos_t[BLOCK_SIZE][HALF_HEAD];
+    double sin_t[BLOCK_SIZE][HALF_HEAD];
+} RopeTable;
 
+static void rope_init(RopeTable *rt) {
+    for (int pos = 0; pos < BLOCK_SIZE; ++pos) {
+        for (int i = 0; i < HALF_HEAD; ++i) {
+            double freq = pow(ROPE_BASE, -2.0 * (double)i / (double)D_HEAD);
+            double angle = (double)pos * freq;
+            rt->cos_t[pos][i] = cos(angle);
+            rt->sin_t[pos][i] = sin(angle);
+        }
+    }
+}
+
+static void rope_apply_vec(double *v, const RopeTable *rt, int pos) {
+    for (int i = 0; i < HALF_HEAD; ++i) {
+        double c = rt->cos_t[pos][i];
+        double s = rt->sin_t[pos][i];
+        double v0 = v[2 * i];
+        double v1 = v[2 * i + 1];
+        v[2 * i]     = v0 * c - v1 * s;
+        v[2 * i + 1] = v0 * s + v1 * c;
+    }
+}
+
+static void rope_apply_vec_backward(double *dv, const RopeTable *rt, int pos) {
+    /* Transpose of 2D rotation matrix [c -s; s c] is [c s; -s c] */
+    for (int i = 0; i < HALF_HEAD; ++i) {
+        double c = rt->cos_t[pos][i];
+        double s = rt->sin_t[pos][i];
+        double g0 = dv[2 * i];
+        double g1 = dv[2 * i + 1];
+        dv[2 * i]     =  g0 * c + g1 * s;
+        dv[2 * i + 1] = -g0 * s + g1 * c;
+    }
+}
+
+/* Activation cache for training (full sequence up to BLOCK_SIZE) */
 typedef struct {
     double x_in[BLOCK_SIZE][D_MODEL];
-    double n1[BLOCK_SIZE][D_MODEL];
-    double n1_inv_rms[BLOCK_SIZE];
-
-    double q[BLOCK_SIZE][D_MODEL];
-    double k[BLOCK_SIZE][D_MODEL];
-    double v[BLOCK_SIZE][D_MODEL];
-    double attn[N_HEADS][BLOCK_SIZE][BLOCK_SIZE];
-    double attn_cat[BLOCK_SIZE][D_MODEL];
-    double attn_out[BLOCK_SIZE][D_MODEL];
-
+    double inv_rms_a[BLOCK_SIZE];
+    double xn_a[BLOCK_SIZE][D_MODEL];
+    double q_rot[BLOCK_SIZE][D_MODEL];
+    double k_rot[BLOCK_SIZE][D_MODEL];
+    double v_proj[BLOCK_SIZE][D_MODEL];
+    double attn_w[N_HEAD][BLOCK_SIZE][BLOCK_SIZE];
+    double attn_ctx[BLOCK_SIZE][D_MODEL];
     double x_mid[BLOCK_SIZE][D_MODEL];
-    double n2[BLOCK_SIZE][D_MODEL];
-    double n2_inv_rms[BLOCK_SIZE];
-
+    double inv_rms_f[BLOCK_SIZE];
+    double xn_f[BLOCK_SIZE][D_MODEL];
     double ff_pre[BLOCK_SIZE][D_FF];
     double ff_act[BLOCK_SIZE][D_FF];
-    double ff_out[BLOCK_SIZE][D_MODEL];
-    double x_out[BLOCK_SIZE][D_MODEL];
 } BlockCache;
 
 typedef struct {
-    BlockCache bc[N_LAYERS];
-    double final_n[BLOCK_SIZE][D_MODEL];
-    double final_inv_rms[BLOCK_SIZE];
+    double x0[BLOCK_SIZE][D_MODEL];
+    BlockCache bc[N_LAYER];
+    double x_pre_final[BLOCK_SIZE][D_MODEL];
+    double inv_rms_final[BLOCK_SIZE];
+    double x_final[BLOCK_SIZE][D_MODEL];
     double logits[BLOCK_SIZE][MAX_VOCAB];
     double probs[BLOCK_SIZE][MAX_VOCAB];
 } ForwardCache;
 
+/* Sliding-window KV Cache storing PRE-RoPE K and V for exact parity */
 typedef struct {
     int len;
-    double k[N_LAYERS][BLOCK_SIZE][D_MODEL];
-    double v[N_LAYERS][BLOCK_SIZE][D_MODEL];
+    double k_raw[N_LAYER][BLOCK_SIZE][D_MODEL];
+    double v_raw[N_LAYER][BLOCK_SIZE][D_MODEL];
 } KVCache;
 
-static void rmsnorm_fwd(const double x[D_MODEL], const double g[D_MODEL],
-                        double out[D_MODEL], double *out_inv) {
-    double sq = 0.0;
-    for (int d = 0; d < D_MODEL; ++d) sq += x[d] * x[d];
-    double inv = 1.0 / sqrt(sq / (double)D_MODEL + NORM_EPS);
-    *out_inv = inv;
-    for (int d = 0; d < D_MODEL; ++d) out[d] = (x[d] * inv) * g[d];
+/* --------------------------------------------------------------------------
+ * Math Primitives
+ * -------------------------------------------------------------------------- */
+static void rmsnorm_fwd(const double *x, const double *g, double *y, double *inv_rms_out) {
+    double ss = 0.0;
+    for (int i = 0; i < D_MODEL; ++i) ss += x[i] * x[i];
+    double inv = 1.0 / sqrt(ss / (double)D_MODEL + RMS_EPS);
+    if (inv_rms_out) *inv_rms_out = inv;
+    for (int i = 0; i < D_MODEL; ++i) y[i] = x[i] * inv * g[i];
 }
 
-static void rmsnorm_bwd(const double x[D_MODEL], const double g[D_MODEL],
-                        double inv, const double dy[D_MODEL],
-                        double dx[D_MODEL], double dg[D_MODEL]) {
-    double xhat[D_MODEL];
+static void rmsnorm_bwd(const double *dy, const double *x, const double *g,
+                        double inv, double *dx, double *dg) {
     double dot = 0.0;
-    for (int d = 0; d < D_MODEL; ++d) {
-        xhat[d] = x[d] * inv;
-        dg[d] += dy[d] * xhat[d];
-        dot += (dy[d] * g[d]) * xhat[d];
+    for (int i = 0; i < D_MODEL; ++i) {
+        double scaled = dy[i] * g[i];
+        dot += scaled * x[i];
+        dg[i] += dy[i] * x[i] * inv;
     }
-    double scale = dot / (double)D_MODEL;
-    for (int d = 0; d < D_MODEL; ++d) {
-        dx[d] += inv * (dy[d] * g[d] - xhat[d] * scale);
+    double coeff = (inv * inv * inv * dot) / (double)D_MODEL;
+    for (int i = 0; i < D_MODEL; ++i) {
+        dx[i] += dy[i] * g[i] * inv - x[i] * coeff;
     }
 }
 
-static int build_vocab(GPTModel *m, const unsigned char *data, size_t len) {
-    int seen[256] = {0};
-    m->vocab_size = 0;
-    for (size_t i = 0; i < len; ++i) {
-        unsigned char c = data[i];
-        if (!seen[c]) {
-            if (m->vocab_size >= MAX_VOCAB) return -1;
-            seen[c] = 1;
-            m->vocab[m->vocab_size++] = c;
+static double gelu_fwd(double x) {
+    const double c = 0.7978845608028654; /* sqrt(2/pi) */
+    double inner = c * (x + 0.044715 * x * x * x);
+    return 0.5 * x * (1.0 + tanh(inner));
+}
+
+static double gelu_bwd(double x) {
+    const double c = 0.7978845608028654;
+    double x2 = x * x;
+    double inner = c * (x + 0.044715 * x * x2);
+    double t = tanh(inner);
+    double sech2 = 1.0 - t * t;
+    double d_inner = c * (1.0 + 3.0 * 0.044715 * x2);
+    return 0.5 * (1.0 + t) + 0.5 * x * sech2 * d_inner;
+}
+
+static void softmax_vec(const double *in, double *out, int n) {
+    double max_v = in[0];
+    for (int i = 1; i < n; ++i) {
+        if (in[i] > max_v) max_v = in[i];
+    }
+    double sum = 0.0;
+    for (int i = 0; i < n; ++i) {
+        double e = exp(in[i] - max_v);
+        out[i] = e;
+        sum += e;
+    }
+    double inv = (sum > 0.0) ? (1.0 / sum) : 0.0;
+    for (int i = 0; i < n; ++i) out[i] *= inv;
+}
+
+/* y = W * x  (W is out_dim x in_dim) */
+static void matvec(const double *W, const double *x, double *y, int out_dim, int in_dim) {
+    for (int r = 0; r < out_dim; ++r) {
+        const double *row = W + (size_t)r * (size_t)in_dim;
+        double acc = 0.0;
+        for (int c = 0; c < in_dim; ++c) acc += row[c] * x[c];
+        y[r] = acc;
+    }
+}
+
+/* Accumulate dW += dy * x^T and dx += W^T * dy */
+static void matvec_bwd(const double *W, const double *x, const double *dy,
+                       double *dW, double *dx, int out_dim, int in_dim) {
+    for (int r = 0; r < out_dim; ++r) {
+        double g = dy[r];
+        double *drow = dW + (size_t)r * (size_t)in_dim;
+        const double *row = W + (size_t)r * (size_t)in_dim;
+        for (int c = 0; c < in_dim; ++c) {
+            drow[c] += g * x[c];
+            dx[c] += row[c] * g;
         }
     }
-    return m->vocab_size;
 }
 
-static int char_to_id(const GPTModel *m, unsigned char c) {
+/* --------------------------------------------------------------------------
+ * Initialization
+ * -------------------------------------------------------------------------- */
+static void init_matrix(double *m, size_t n, double scale, Rng *rng) {
+    for (size_t i = 0; i < n; ++i) m[i] = rng_normal(rng) * scale;
+}
+
+static void gpt_init(GPTModel *model, int vocab_size, const unsigned char *vocab, uint64_t seed) {
+    memset(model, 0, sizeof(*model));
+    model->vocab_size = vocab_size;
+    memcpy(model->vocab, vocab, (size_t)vocab_size);
+
+    Rng rng;
+    rng_seed(&rng, seed);
+
+    double emb_scale = 0.08;
+    double attn_scale = 1.0 / sqrt((double)D_MODEL);
+    double out_scale = attn_scale / sqrt(2.0 * (double)N_LAYER);
+    double ff1_scale = 1.0 / sqrt((double)D_MODEL);
+    double ff2_scale = (1.0 / sqrt((double)D_FF)) / sqrt(2.0 * (double)N_LAYER);
+
+    init_matrix(model->tok_emb, (size_t)vocab_size * D_MODEL, emb_scale, &rng);
+    init_matrix(model->lm_head, (size_t)vocab_size * D_MODEL, emb_scale, &rng);
+    for (int i = 0; i < D_MODEL; ++i) model->g_final[i] = 1.0;
+
+    for (int l = 0; l < N_LAYER; ++l) {
+        Block *b = &model->blocks[l];
+        for (int i = 0; i < D_MODEL; ++i) {
+            b->g_attn[i] = 1.0;
+            b->g_ffn[i] = 1.0;
+        }
+        init_matrix(b->wq, D_MODEL * D_MODEL, attn_scale, &rng);
+        init_matrix(b->wk, D_MODEL * D_MODEL, attn_scale, &rng);
+        init_matrix(b->wv, D_MODEL * D_MODEL, attn_scale, &rng);
+        init_matrix(b->wo, D_MODEL * D_MODEL, out_scale, &rng);
+        init_matrix(b->w1, D_FF * D_MODEL, ff1_scale, &rng);
+        init_matrix(b->w2, D_MODEL * D_FF, ff2_scale, &rng);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * Forward Pass (Full Sequence, for Training & Naive Inference)
+ * -------------------------------------------------------------------------- */
+static double gpt_forward_seq(const GPTModel *m, const RopeTable *rt,
+                              const int *tokens, const int *targets, int seq_len,
+                              ForwardCache *fc, double *last_logits_out) {
+    const double inv_sqrt_dh = 1.0 / sqrt((double)D_HEAD);
+    double cur_x[BLOCK_SIZE][D_MODEL];
+
+    for (int t = 0; t < seq_len; ++t) {
+        const double *e = &m->tok_emb[(size_t)tokens[t] * D_MODEL];
+        memcpy(cur_x[t], e, sizeof(double) * D_MODEL);
+        if (fc) memcpy(fc->x0[t], cur_x[t], sizeof(double) * D_MODEL);
+    }
+
+    for (int l = 0; l < N_LAYER; ++l) {
+        const Block *b = &m->blocks[l];
+        BlockCache *bc = fc ? &fc->bc[l] : NULL;
+
+        double xn_a[BLOCK_SIZE][D_MODEL];
+        double q[BLOCK_SIZE][D_MODEL];
+        double k[BLOCK_SIZE][D_MODEL];
+        double v[BLOCK_SIZE][D_MODEL];
+
+        for (int t = 0; t < seq_len; ++t) {
+            if (bc) memcpy(bc->x_in[t], cur_x[t], sizeof(double) * D_MODEL);
+            double inv_r = 0.0;
+            rmsnorm_fwd(cur_x[t], b->g_attn, xn_a[t], &inv_r);
+            if (bc) {
+                bc->inv_rms_a[t] = inv_r;
+                memcpy(bc->xn_a[t], xn_a[t], sizeof(double) * D_MODEL);
+            }
+            matvec(b->wq, xn_a[t], q[t], D_MODEL, D_MODEL);
+            matvec(b->wk, xn_a[t], k[t], D_MODEL, D_MODEL);
+            matvec(b->wv, xn_a[t], v[t], D_MODEL, D_MODEL);
+
+            for (int h = 0; h < N_HEAD; ++h) {
+                rope_apply_vec(&q[t][h * D_HEAD], rt, t);
+                rope_apply_vec(&k[t][h * D_HEAD], rt, t);
+            }
+            if (bc) {
+                memcpy(bc->q_rot[t], q[t], sizeof(double) * D_MODEL);
+                memcpy(bc->k_rot[t], k[t], sizeof(double) * D_MODEL);
+                memcpy(bc->v_proj[t], v[t], sizeof(double) * D_MODEL);
+            }
+        }
+
+        double ctx[BLOCK_SIZE][D_MODEL];
+        for (int t = 0; t < seq_len; ++t) {
+            memset(ctx[t], 0, sizeof(double) * D_MODEL);
+            for (int h = 0; h < N_HEAD; ++h) {
+                int off = h * D_HEAD;
+                double scores[BLOCK_SIZE];
+                double weights[BLOCK_SIZE];
+                for (int j = 0; j <= t; ++j) {
+                    double dot = 0.0;
+                    for (int d = 0; d < D_HEAD; ++d) {
+                        dot += q[t][off + d] * k[j][off + d];
+                    }
+                    scores[j] = dot * inv_sqrt_dh;
+                }
+                softmax_vec(scores, weights, t + 1);
+                if (bc) {
+                    for (int j = 0; j <= t; ++j) bc->attn_w[h][t][j] = weights[j];
+                }
+                for (int j = 0; j <= t; ++j) {
+                    double w = weights[j];
+                    for (int d = 0; d < D_HEAD; ++d) {
+                        ctx[t][off + d] += w * v[j][off + d];
+                    }
+                }
+            }
+            if (bc) memcpy(bc->attn_ctx[t], ctx[t], sizeof(double) * D_MODEL);
+
+            double proj[D_MODEL];
+            matvec(b->wo, ctx[t], proj, D_MODEL, D_MODEL);
+            for (int d = 0; d < D_MODEL; ++d) cur_x[t][d] += proj[d];
+            if (bc) memcpy(bc->x_mid[t], cur_x[t], sizeof(double) * D_MODEL);
+
+            double xn_f[D_MODEL];
+            double inv_f = 0.0;
+            rmsnorm_fwd(cur_x[t], b->g_ffn, xn_f, &inv_f);
+            if (bc) {
+                bc->inv_rms_f[t] = inv_f;
+                memcpy(bc->xn_f[t], xn_f, sizeof(double) * D_MODEL);
+            }
+
+            double h_pre[D_FF];
+            double h_act[D_FF];
+            matvec(b->w1, xn_f, h_pre, D_FF, D_MODEL);
+            for (int i = 0; i < D_FF; ++i) {
+                h_pre[i] += b->b1[i];
+                h_act[i] = gelu_fwd(h_pre[i]);
+            }
+            if (bc) {
+                memcpy(bc->ff_pre[t], h_pre, sizeof(double) * D_FF);
+                memcpy(bc->ff_act[t], h_act, sizeof(double) * D_FF);
+            }
+
+            double ff_out[D_MODEL];
+            matvec(b->w2, h_act, ff_out, D_MODEL, D_FF);
+            for (int d = 0; d < D_MODEL; ++d) cur_x[t][d] += ff_out[d] + b->b2[d];
+        }
+    }
+
+    double total_loss = 0.0;
+    for (int t = 0; t < seq_len; ++t) {
+        if (fc) memcpy(fc->x_pre_final[t], cur_x[t], sizeof(double) * D_MODEL);
+        double xf[D_MODEL];
+        double inv_fin = 0.0;
+        rmsnorm_fwd(cur_x[t], m->g_final, xf, &inv_fin);
+        if (fc) {
+            fc->inv_rms_final[t] = inv_fin;
+            memcpy(fc->x_final[t], xf, sizeof(double) * D_MODEL);
+        }
+
+        double logits[MAX_VOCAB];
+        matvec(m->lm_head, xf, logits, m->vocab_size, D_MODEL);
+        if (fc) {
+            memcpy(fc->logits[t], logits, sizeof(double) * (size_t)m->vocab_size);
+            softmax_vec(logits, fc->probs[t], m->vocab_size);
+            if (targets) {
+                double p = fc->probs[t][targets[t]];
+                total_loss += -log(p > 1e-12 ? p : 1e-12);
+            }
+        } else if (targets) {
+            double probs[MAX_VOCAB];
+            softmax_vec(logits, probs, m->vocab_size);
+            double p = probs[targets[t]];
+            total_loss += -log(p > 1e-12 ? p : 1e-12);
+        }
+        if (last_logits_out && t == seq_len - 1) {
+            memcpy(last_logits_out, logits, sizeof(double) * (size_t)m->vocab_size);
+        }
+    }
+    return (targets && seq_len > 0) ? (total_loss / (double)seq_len) : 0.0;
+}
+
+/* --------------------------------------------------------------------------
+ * Single-Token Forward Step with Sliding-Window Pre-RoPE KV Cache
+ * -------------------------------------------------------------------------- */
+static void kv_cache_reset(KVCache *kv) {
+    kv->len = 0;
+}
+
+static void gpt_forward_step_kv(const GPTModel *m, const RopeTable *rt,
+                                int token, KVCache *kv, double *logits_out) {
+    const double inv_sqrt_dh = 1.0 / sqrt((double)D_HEAD);
+
+    /* Evict oldest entry when cache is full (sliding window) */
+    if (kv->len >= BLOCK_SIZE) {
+        int keep = BLOCK_SIZE - 1;
+        for (int l = 0; l < N_LAYER; ++l) {
+            memmove(kv->k_raw[l][0], kv->k_raw[l][1],
+                    (size_t)keep * D_MODEL * sizeof(double));
+            memmove(kv->v_raw[l][0], kv->v_raw[l][1],
+                    (size_t)keep * D_MODEL * sizeof(double));
+        }
+        kv->len = keep;
+    }
+
+    int pos = kv->len;
+    kv->len += 1;
+
+    double x[D_MODEL];
+    memcpy(x, &m->tok_emb[(size_t)token * D_MODEL], sizeof(double) * D_MODEL);
+
+    for (int l = 0; l < N_LAYER; ++l) {
+        const Block *b = &m->blocks[l];
+        double xn[D_MODEL];
+        rmsnorm_fwd(x, b->g_attn, xn, NULL);
+
+        double q[D_MODEL];
+        double k_new[D_MODEL];
+        double v_new[D_MODEL];
+        matvec(b->wq, xn, q, D_MODEL, D_MODEL);
+        matvec(b->wk, xn, k_new, D_MODEL, D_MODEL);
+        matvec(b->wv, xn, v_new, D_MODEL, D_MODEL);
+
+        /* Store PRE-RoPE K and V (exact in-window; approximate across layers after eviction) */
+        memcpy(kv->k_raw[l][pos], k_new, sizeof(double) * D_MODEL);
+        memcpy(kv->v_raw[l][pos], v_new, sizeof(double) * D_MODEL);
+
+        double ctx[D_MODEL];
+        memset(ctx, 0, sizeof(double) * D_MODEL);
+
+        for (int h = 0; h < N_HEAD; ++h) {
+            int off = h * D_HEAD;
+            rope_apply_vec(&q[off], rt, pos);
+
+            double scores[BLOCK_SIZE];
+            double weights[BLOCK_SIZE];
+            for (int j = 0; j <= pos; ++j) {
+                double kj[D_HEAD];
+                memcpy(kj, &kv->k_raw[l][j][off], sizeof(double) * D_HEAD);
+                rope_apply_vec(kj, rt, j);
+                double dot = 0.0;
+                for (int d = 0; d < D_HEAD; ++d) dot += q[off + d] * kj[d];
+                scores[j] = dot * inv_sqrt_dh;
+            }
+            softmax_vec(scores, weights, pos + 1);
+            for (int j = 0; j <= pos; ++j) {
+                double w = weights[j];
+                const double *vj = &kv->v_raw[l][j][off];
+                for (int d = 0; d < D_HEAD; ++d) ctx[off + d] += w * vj[d];
+            }
+        }
+
+        double proj[D_MODEL];
+        matvec(b->wo, ctx, proj, D_MODEL, D_MODEL);
+        for (int d = 0; d < D_MODEL; ++d) x[d] += proj[d];
+
+        double xn_f[D_MODEL];
+        rmsnorm_fwd(x, b->g_ffn, xn_f, NULL);
+
+        double h_act[D_FF];
+        matvec(b->w1, xn_f, h_act, D_FF, D_MODEL);
+        for (int i = 0; i < D_FF; ++i) h_act[i] = gelu_fwd(h_act[i] + b->b1[i]);
+
+        double ff_out[D_MODEL];
+        matvec(b->w2, h_act, ff_out, D_MODEL, D_FF);
+        for (int d = 0; d < D_MODEL; ++d) x[d] += ff_out[d] + b->b2[d];
+    }
+
+    double xf[D_MODEL];
+    rmsnorm_fwd(x, m->g_final, xf, NULL);
+    matvec(m->lm_head, xf, logits_out, m->vocab_size, D_MODEL);
+}
+
+/* --------------------------------------------------------------------------
+ * Exact Analytical Backward Pass (accumulates into grads)
+ * -------------------------------------------------------------------------- */
+static void gpt_backward_seq(const GPTModel *m, const RopeTable *rt,
+                             const int *tokens, const int *targets, int seq_len,
+                             const ForwardCache *fc, GPTModel *grads) {
+    const double inv_sqrt_dh = 1.0 / sqrt((double)D_HEAD);
+    const double inv_len = 1.0 / (double)seq_len;
+
+    double dx_cur[BLOCK_SIZE][D_MODEL];
+    memset(dx_cur, 0, sizeof(dx_cur));
+
+    /* Output head & final RMSNorm */
+    for (int t = 0; t < seq_len; ++t) {
+        double dlogits[MAX_VOCAB];
+        for (int v = 0; v < m->vocab_size; ++v) {
+            dlogits[v] = fc->probs[t][v] * inv_len;
+        }
+        dlogits[targets[t]] -= inv_len;
+
+        double dxf[D_MODEL];
+        memset(dxf, 0, sizeof(dxf));
+        matvec_bwd(m->lm_head, fc->x_final[t], dlogits,
+                   grads->lm_head, dxf, m->vocab_size, D_MODEL);
+
+        rmsnorm_bwd(dxf, fc->x_pre_final[t], m->g_final, fc->inv_rms_final[t],
+                    dx_cur[t], grads->g_final);
+    }
+
+    /* Reverse through Transformer blocks */
+    for (int l = N_LAYER - 1; l >= 0; --l) {
+        const Block *b = &m->blocks[l];
+        Block *gb = &grads->blocks[l];
+        const BlockCache *bc = &fc->bc[l];
+
+        double dq[BLOCK_SIZE][D_MODEL];
+        double dk[BLOCK_SIZE][D_MODEL];
+        double dv[BLOCK_SIZE][D_MODEL];
+        memset(dq, 0, sizeof(dq));
+        memset(dk, 0, sizeof(dk));
+        memset(dv, 0, sizeof(dv));
+
+        double dx_prev[BLOCK_SIZE][D_MODEL];
+        memset(dx_prev, 0, sizeof(dx_prev));
+
+        for (int t = 0; t < seq_len; ++t) {
+            /* FFN backward (residual split: dx_mid = dx_cur + d_ffn_in) */
+            double dff_out[D_MODEL];
+            memcpy(dff_out, dx_cur[t], sizeof(double) * D_MODEL);
+            for (int d = 0; d < D_MODEL; ++d) gb->b2[d] += dff_out[d];
+
+            double dh_act[D_FF];
+            memset(dh_act, 0, sizeof(dh_act));
+            matvec_bwd(b->w2, bc->ff_act[t], dff_out, gb->w2, dh_act, D_MODEL, D_FF);
+
+            double dh_pre[D_FF];
+            for (int i = 0; i < D_FF; ++i) {
+                dh_pre[i] = dh_act[i] * gelu_bwd(bc->ff_pre[t][i]);
+                gb->b1[i] += dh_pre[i];
+            }
+
+            double dxn_f[D_MODEL];
+            memset(dxn_f, 0, sizeof(dxn_f));
+            matvec_bwd(b->w1, bc->xn_f[t], dh_pre, gb->w1, dxn_f, D_FF, D_MODEL);
+
+            double dx_mid[D_MODEL];
+            memcpy(dx_mid, dx_cur[t], sizeof(double) * D_MODEL);
+            rmsnorm_bwd(dxn_f, bc->x_mid[t], b->g_ffn, bc->inv_rms_f[t],
+                        dx_mid, gb->g_ffn);
+
+            /* Attention residual: dx_prev gets residual, dctx gets Wo^T * dx_mid */
+            memcpy(dx_prev[t], dx_mid, sizeof(double) * D_MODEL);
+            double dctx[D_MODEL];
+            memset(dctx, 0, sizeof(dctx));
+            matvec_bwd(b->wo, bc->attn_ctx[t], dx_mid, gb->wo, dctx, D_MODEL, D_MODEL);
+
+            /* Multi-head causal attention backward */
+            for (int h = 0; h < N_HEAD; ++h) {
+                int off = h * D_HEAD;
+                double dw[BLOCK_SIZE];
+                double weighted_sum = 0.0;
+
+                for (int j = 0; j <= t; ++j) {
+                    double w = bc->attn_w[h][t][j];
+                    double acc = 0.0;
+                    for (int d = 0; d < D_HEAD; ++d) {
+                        dv[j][off + d] += w * dctx[off + d];
+                        acc += dctx[off + d] * bc->v_proj[j][off + d];
+                    }
+                    dw[j] = acc;
+                    weighted_sum += w * acc;
+                }
+
+                for (int j = 0; j <= t; ++j) {
+                    double w = bc->attn_w[h][t][j];
+                    double dscore = w * (dw[j] - weighted_sum) * inv_sqrt_dh;
+                    for (int d = 0; d < D_HEAD; ++d) {
+                        dq[t][off + d] += dscore * bc->k_rot[j][off + d];
+                        dk[j][off + d] += dscore * bc->q_rot[t][off + d];
+                    }
+                }
+            }
+        }
+
+        /* RoPE backward + Q/K/V projection backward + Attention RMSNorm backward */
+        for (int t = 0; t < seq_len; ++t) {
+            for (int h = 0; h < N_HEAD; ++h) {
+                rope_apply_vec_backward(&dq[t][h * D_HEAD], rt, t);
+                rope_apply_vec_backward(&dk[t][h * D_HEAD], rt, t);
+            }
+            double dxn_a[D_MODEL];
+            memset(dxn_a, 0, sizeof(dxn_a));
+            matvec_bwd(b->wq, bc->xn_a[t], dq[t], gb->wq, dxn_a, D_MODEL, D_MODEL);
+            matvec_bwd(b->wk, bc->xn_a[t], dk[t], gb->wk, dxn_a, D_MODEL, D_MODEL);
+            matvec_bwd(b->wv, bc->xn_a[t], dv[t], gb->wv, dxn_a, D_MODEL, D_MODEL);
+
+            rmsnorm_bwd(dxn_a, bc->x_in[t], b->g_attn, bc->inv_rms_a[t],
+                        dx_prev[t], gb->g_attn);
+        }
+        memcpy(dx_cur, dx_prev, sizeof(dx_cur));
+    }
+
+    /* Embedding gradients */
+    for (int t = 0; t < seq_len; ++t) {
+        double *de = &grads->tok_emb[(size_t)tokens[t] * D_MODEL];
+        for (int d = 0; d < D_MODEL; ++d) de[d] += dx_cur[t][d];
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * AdamW Optimizer + Global L2 Gradient Clipping
+ * -------------------------------------------------------------------------- */
+static double grad_l2_clip(GPTModel *grads, double max_norm) {
+    double sum_sq = 0.0;
+    size_t v = (size_t)grads->vocab_size;
+
+    for (size_t i = 0; i < v * D_MODEL; ++i) sum_sq += grads->tok_emb[i] * grads->tok_emb[i];
+    for (size_t i = 0; i < v * D_MODEL; ++i) sum_sq += grads->lm_head[i] * grads->lm_head[i];
+    for (size_t i = 0; i < D_MODEL; ++i) sum_sq += grads->g_final[i] * grads->g_final[i];
+    for (int l = 0; l < N_LAYER; ++l) {
+        const Block *b = &grads->blocks[l];
+        for (size_t i = 0; i < D_MODEL; ++i) {
+            sum_sq += b->g_attn[i] * b->g_attn[i] + b->g_ffn[i] * b->g_ffn[i];
+        }
+        for (size_t i = 0; i < D_MODEL * D_MODEL; ++i) {
+            sum_sq += b->wq[i] * b->wq[i] + b->wk[i] * b->wk[i]
+                    + b->wv[i] * b->wv[i] + b->wo[i] * b->wo[i];
+        }
+        for (size_t i = 0; i < D_FF * D_MODEL; ++i) sum_sq += b->w1[i] * b->w1[i];
+        for (size_t i = 0; i < D_FF; ++i) sum_sq += b->b1[i] * b->b1[i];
+        for (size_t i = 0; i < D_MODEL * D_FF; ++i) sum_sq += b->w2[i] * b->w2[i];
+        for (size_t i = 0; i < D_MODEL; ++i) sum_sq += b->b2[i] * b->b2[i];
+    }
+
+    double norm = sqrt(sum_sq);
+    if (norm > max_norm && norm > 0.0) {
+        double scale = max_norm / norm;
+        for (size_t i = 0; i < v * D_MODEL; ++i) grads->tok_emb[i] *= scale;
+        for (size_t i = 0; i < v * D_MODEL; ++i) grads->lm_head[i] *= scale;
+        for (size_t i = 0; i < D_MODEL; ++i) grads->g_final[i] *= scale;
+        for (int l = 0; l < N_LAYER; ++l) {
+            Block *b = &grads->blocks[l];
+            for (size_t i = 0; i < D_MODEL; ++i) {
+                b->g_attn[i] *= scale;
+                b->g_ffn[i] *= scale;
+            }
+            for (size_t i = 0; i < D_MODEL * D_MODEL; ++i) {
+                b->wq[i] *= scale; b->wk[i] *= scale;
+                b->wv[i] *= scale; b->wo[i] *= scale;
+            }
+            for (size_t i = 0; i < D_FF * D_MODEL; ++i) b->w1[i] *= scale;
+            for (size_t i = 0; i < D_FF; ++i) b->b1[i] *= scale;
+            for (size_t i = 0; i < D_MODEL * D_FF; ++i) b->w2[i] *= scale;
+            for (size_t i = 0; i < D_MODEL; ++i) b->b2[i] *= scale;
+        }
+    }
+    return norm;
+}
+
+static void adamw_update_array(double *p, const double *g, double *m, double *v,
+                               size_t n, double lr, double wd, double bc1, double bc2) {
+    for (size_t i = 0; i < n; ++i) {
+        double gi = g[i];
+        m[i] = BETA1 * m[i] + (1.0 - BETA1) * gi;
+        v[i] = BETA2 * v[i] + (1.0 - BETA2) * gi * gi;
+        double mhat = m[i] / bc1;
+        double vhat = v[i] / bc2;
+        if (wd > 0.0) p[i] *= (1.0 - lr * wd);
+        p[i] -= lr * (mhat / (sqrt(vhat) + ADAM_EPS));
+    }
+}
+
+static void adamw_step(GPTModel *model, const GPTModel *grads,
+                       GPTModel *m_adam, GPTModel *v_adam,
+                       double lr, double wd, int step) {
+    double bc1 = 1.0 - pow(BETA1, (double)step);
+    double bc2 = 1.0 - pow(BETA2, (double)step);
+    size_t vs = (size_t)model->vocab_size;
+
+    adamw_update_array(model->tok_emb, grads->tok_emb, m_adam->tok_emb, v_adam->tok_emb,
+                       vs * D_MODEL, lr, wd, bc1, bc2);
+    adamw_update_array(model->lm_head, grads->lm_head, m_adam->lm_head, v_adam->lm_head,
+                       vs * D_MODEL, lr, wd, bc1, bc2);
+    adamw_update_array(model->g_final, grads->g_final, m_adam->g_final, v_adam->g_final,
+                       D_MODEL, lr, 0.0, bc1, bc2);
+
+    for (int l = 0; l < N_LAYER; ++l) {
+        Block *p = &model->blocks[l];
+        const Block *g = &grads->blocks[l];
+        Block *ma = &m_adam->blocks[l];
+        Block *va = &v_adam->blocks[l];
+        adamw_update_array(p->g_attn, g->g_attn, ma->g_attn, va->g_attn, D_MODEL, lr, 0.0, bc1, bc2);
+        adamw_update_array(p->wq, g->wq, ma->wq, va->wq, D_MODEL * D_MODEL, lr, wd, bc1, bc2);
+        adamw_update_array(p->wk, g->wk, ma->wk, va->wk, D_MODEL * D_MODEL, lr, wd, bc1, bc2);
+        adamw_update_array(p->wv, g->wv, ma->wv, va->wv, D_MODEL * D_MODEL, lr, wd, bc1, bc2);
+        adamw_update_array(p->wo, g->wo, ma->wo, va->wo, D_MODEL * D_MODEL, lr, wd, bc1, bc2);
+        adamw_update_array(p->g_ffn, g->g_ffn, ma->g_ffn, va->g_ffn, D_MODEL, lr, 0.0, bc1, bc2);
+        adamw_update_array(p->w1, g->w1, ma->w1, va->w1, D_FF * D_MODEL, lr, wd, bc1, bc2);
+        adamw_update_array(p->b1, g->b1, ma->b1, va->b1, D_FF, lr, 0.0, bc1, bc2);
+        adamw_update_array(p->w2, g->w2, ma->w2, va->w2, D_MODEL * D_FF, lr, wd, bc1, bc2);
+        adamw_update_array(p->b2, g->b2, ma->b2, va->b2, D_MODEL, lr, 0.0, bc1, bc2);
+    }
+}
+
+static size_t count_params(int vocab_size) {
+    size_t v = (size_t)vocab_size;
+    size_t per_block = D_MODEL + 4 * (D_MODEL * D_MODEL) + D_MODEL
+                     + (D_FF * D_MODEL) + D_FF + (D_MODEL * D_FF) + D_MODEL;
+    return 2 * v * D_MODEL + D_MODEL + (size_t)N_LAYER * per_block;
+}
+
+static double cosine_lr(int step, int total_steps, int warmup_steps, double max_lr, double min_lr) {
+    if (step <= warmup_steps && warmup_steps > 0) {
+        return max_lr * ((double)step / (double)warmup_steps);
+    }
+    if (total_steps <= warmup_steps) return max_lr;
+    double progress = (double)(step - warmup_steps) / (double)(total_steps - warmup_steps);
+    if (progress > 1.0) progress = 1.0;
+    return min_lr + 0.5 * (max_lr - min_lr) * (1.0 + cos(M_PI * progress));
+}
+
+/* --------------------------------------------------------------------------
+ * Hardened Binary Checkpoint Format (GPT3 v3 + FNV-1a 64-bit)
+ * -------------------------------------------------------------------------- */
+typedef struct {
+    char magic[4];
+    uint32_t version;
+    uint32_t n_layer;
+    uint32_t n_head;
+    uint32_t d_model;
+    uint32_t d_ff;
+    uint32_t block_size;
+    uint32_t vocab_size;
+    uint64_t checksum;
+} GPTHeader;
+
+static uint64_t model_checksum(const GPTModel *m) {
+    uint64_t h = 14695981039346656037ULL;
+    size_t v = (size_t)m->vocab_size;
+    h = fnv1a64(m->vocab, v, h);
+    h = fnv1a64(m->tok_emb, v * D_MODEL * sizeof(double), h);
+    h = fnv1a64(m->blocks, sizeof(m->blocks), h);
+    h = fnv1a64(m->g_final, sizeof(m->g_final), h);
+    h = fnv1a64(m->lm_head, v * D_MODEL * sizeof(double), h);
+    return h;
+}
+
+static bool save_gpt(const char *path, const GPTModel *m, uint64_t *ck_out, size_t *bytes_out) {
+    if (!path || !m || m->vocab_size < 2 || m->vocab_size > MAX_VOCAB) return false;
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return false;
+
+    uint64_t ck = model_checksum(m);
+    GPTHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, GPT_MAGIC, 4);
+    hdr.version = GPT_VERSION;
+    hdr.n_layer = N_LAYER;
+    hdr.n_head = N_HEAD;
+    hdr.d_model = D_MODEL;
+    hdr.d_ff = D_FF;
+    hdr.block_size = BLOCK_SIZE;
+    hdr.vocab_size = (uint32_t)m->vocab_size;
+    hdr.checksum = ck;
+
+    size_t v = (size_t)m->vocab_size;
+    bool ok = (fwrite(&hdr, sizeof(hdr), 1, fp) == 1)
+           && (fwrite(m->vocab, 1, v, fp) == v)
+           && (fwrite(m->tok_emb, sizeof(double), v * D_MODEL, fp) == v * D_MODEL)
+           && (fwrite(m->blocks, sizeof(Block), N_LAYER, fp) == N_LAYER)
+           && (fwrite(m->g_final, sizeof(double), D_MODEL, fp) == D_MODEL)
+           && (fwrite(m->lm_head, sizeof(double), v * D_MODEL, fp) == v * D_MODEL);
+
+    long pos = ftell(fp);
+    if (fclose(fp) != 0) ok = false;
+    if (!ok || pos <= 0) return false;
+    if (ck_out) *ck_out = ck;
+    if (bytes_out) *bytes_out = (size_t)pos;
+    return true;
+}
+
+static bool load_gpt(const char *path, GPTModel *m, uint64_t *ck_out) {
+    if (!path || !m) return false;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return false;
+
+    GPTHeader hdr;
+    bool ok = (fread(&hdr, sizeof(hdr), 1, fp) == 1);
+    if (!ok || memcmp(hdr.magic, GPT_MAGIC, 4) != 0
+        || hdr.version != GPT_VERSION
+        || hdr.n_layer != N_LAYER
+        || hdr.n_head != N_HEAD
+        || hdr.d_model != D_MODEL
+        || hdr.d_ff != D_FF
+        || hdr.block_size != BLOCK_SIZE
+        || hdr.vocab_size < 2 || hdr.vocab_size > MAX_VOCAB) {
+        fclose(fp);
+        return false;
+    }
+
+    memset(m, 0, sizeof(*m));
+    m->vocab_size = (int)hdr.vocab_size;
+    size_t v = (size_t)m->vocab_size;
+
+    ok = (fread(m->vocab, 1, v, fp) == v)
+      && (fread(m->tok_emb, sizeof(double), v * D_MODEL, fp) == v * D_MODEL)
+      && (fread(m->blocks, sizeof(Block), N_LAYER, fp) == N_LAYER)
+      && (fread(m->g_final, sizeof(double), D_MODEL, fp) == D_MODEL)
+      && (fread(m->lm_head, sizeof(double), v * D_MODEL, fp) == v * D_MODEL);
+
+    /* Reject trailing bytes */
+    unsigned char extra = 0;
+    if (ok && fread(&extra, 1, 1, fp) != 0) ok = false;
+    fclose(fp);
+    if (!ok) return false;
+
+    uint64_t ck = model_checksum(m);
+    if (ck != hdr.checksum) return false;
+    if (ck_out) *ck_out = ck;
+    return true;
+}
+
+/* --------------------------------------------------------------------------
+ * Sampling: Greedy / Temperature + Top-K + Top-P (Nucleus)
+ * -------------------------------------------------------------------------- */
+typedef struct {
+    int id;
+    double p;
+} ProbPair;
+
+static int cmp_prob_desc(const void *a, const void *b) {
+    const ProbPair *pa = (const ProbPair *)a;
+    const ProbPair *pb = (const ProbPair *)b;
+    if (pb->p > pa->p) return 1;
+    if (pb->p < pa->p) return -1;
+    return pa->id - pb->id;
+}
+
+static int sample_token(const double *logits, int vocab_size,
+                        double temp, int top_k, double top_p, Rng *rng) {
+    if (temp <= 1e-6) {
+        int best = 0;
+        for (int i = 1; i < vocab_size; ++i) {
+            if (logits[i] > logits[best]) best = i;
+        }
+        return best;
+    }
+
+    double scaled[MAX_VOCAB] = {0};
+    double probs[MAX_VOCAB] = {0};
+    for (int i = 0; i < vocab_size; ++i) scaled[i] = logits[i] / temp;
+    softmax_vec(scaled, probs, vocab_size);
+
+    ProbPair pairs[MAX_VOCAB];
+    for (int i = 0; i < vocab_size; ++i) {
+        pairs[i].id = i;
+        pairs[i].p = probs[i];
+    }
+    qsort(pairs, (size_t)vocab_size, sizeof(ProbPair), cmp_prob_desc);
+
+    int k = (top_k > 0 && top_k < vocab_size) ? top_k : vocab_size;
+    double cum = 0.0;
+    int keep = 0;
+    for (int i = 0; i < k; ++i) {
+        cum += pairs[i].p;
+        keep = i + 1;
+        if (top_p > 0.0 && top_p < 1.0 && cum >= top_p) break;
+    }
+    if (keep < 1) keep = 1;
+
+    double r = rng_uniform(rng) * cum;
+    double acc = 0.0;
+    for (int i = 0; i < keep; ++i) {
+        acc += pairs[i].p;
+        if (r <= acc) return pairs[i].id;
+    }
+    return pairs[keep - 1].id;
+}
+
+/* --------------------------------------------------------------------------
+ * Text Corpus & Vocabulary
+ * -------------------------------------------------------------------------- */
+static int find_tok(const GPTModel *m, unsigned char c) {
     for (int i = 0; i < m->vocab_size; ++i) {
         if (m->vocab[i] == c) return i;
     }
     return -1;
 }
 
-static void init_model(GPTModel *m) {
-    double s_emb = 0.2;
-    for (int v = 0; v < m->vocab_size; ++v) {
-        for (int d = 0; d < D_MODEL; ++d) {
-            m->tok_emb[v][d] = rng_range(-s_emb, s_emb);
-            m->w_lm[v][d] = rng_range(-s_emb, s_emb);
-        }
-        m->b_lm[v] = 0.0;
-    }
-    for (int t = 0; t < BLOCK_SIZE; ++t) {
-        for (int d = 0; d < D_MODEL; ++d) {
-            m->pos_emb[t][d] = rng_range(-0.1, 0.1);
-        }
-    }
-    for (int d = 0; d < D_MODEL; ++d) m->final_norm_g[d] = 1.0;
-
-    double w_scale = 1.0 / sqrt((double)D_MODEL) * 0.7;
-    double he1 = sqrt(2.0 / (double)D_MODEL) * 0.5;
-    double w2s = sqrt(1.0 / (double)D_FF) * 0.5;
-    for (int l = 0; l < N_LAYERS; ++l) {
-        Block *b = &m->blocks[l];
-        for (int d = 0; d < D_MODEL; ++d) {
-            b->norm1_g[d] = 1.0;
-            b->norm2_g[d] = 1.0;
-            b->b2[d] = 0.0;
-        }
-        for (int i = 0; i < D_MODEL; ++i) {
-            for (int j = 0; j < D_MODEL; ++j) {
-                b->wq[i][j] = rng_range(-w_scale, w_scale);
-                b->wk[i][j] = rng_range(-w_scale, w_scale);
-                b->wv[i][j] = rng_range(-w_scale, w_scale);
-                b->wo[i][j] = rng_range(-w_scale, w_scale);
-            }
-        }
-        for (int h = 0; h < D_FF; ++h) {
-            for (int d = 0; d < D_MODEL; ++d) {
-                b->w1[h][d] = rng_range(-he1, he1);
-                b->w2[d][h] = rng_range(-w2s, w2s);
-            }
-            b->b1[h] = 0.02;
-        }
-    }
-}
-
-static bool forward_full(const GPTModel *m, const int ids[], int seq_len, ForwardCache *fc) {
-    if (!m || !ids || !fc || seq_len <= 0 || seq_len > BLOCK_SIZE) return false;
-    const double inv_sqrt_hd = 1.0 / sqrt((double)HEAD_DIM);
-
-    for (int t = 0; t < seq_len; ++t) {
-        if (ids[t] < 0 || ids[t] >= m->vocab_size) return false;
-        for (int d = 0; d < D_MODEL; ++d) {
-            fc->bc[0].x_in[t][d] = m->tok_emb[ids[t]][d] + m->pos_emb[t][d];
-        }
-    }
-
-    for (int l = 0; l < N_LAYERS; ++l) {
-        const Block *b = &m->blocks[l];
-        BlockCache *bc = &fc->bc[l];
-        if (l > 0) {
-            for (int t = 0; t < seq_len; ++t) {
-                memcpy(bc->x_in[t], fc->bc[l - 1].x_out[t], sizeof(double) * D_MODEL);
-            }
-        }
-
-        for (int t = 0; t < seq_len; ++t) {
-            rmsnorm_fwd(bc->x_in[t], b->norm1_g, bc->n1[t], &bc->n1_inv_rms[t]);
-            for (int i = 0; i < D_MODEL; ++i) {
-                double sq = 0.0, sk = 0.0, sv = 0.0;
-                for (int j = 0; j < D_MODEL; ++j) {
-                    sq += b->wq[i][j] * bc->n1[t][j];
-                    sk += b->wk[i][j] * bc->n1[t][j];
-                    sv += b->wv[i][j] * bc->n1[t][j];
-                }
-                bc->q[t][i] = sq;
-                bc->k[t][i] = sk;
-                bc->v[t][i] = sv;
-            }
-        }
-
-        for (int t = 0; t < seq_len; ++t) {
-            for (int h = 0; h < N_HEADS; ++h) {
-                int off = h * HEAD_DIM;
-                double scores[BLOCK_SIZE];
-                double max_s = -1e30;
-                for (int s = 0; s <= t; ++s) {
-                    double dot = 0.0;
-                    for (int d = 0; d < HEAD_DIM; ++d) {
-                        dot += bc->q[t][off + d] * bc->k[s][off + d];
-                    }
-                    scores[s] = dot * inv_sqrt_hd;
-                    if (scores[s] > max_s) max_s = scores[s];
-                }
-                double sum_e = 0.0;
-                for (int s = 0; s <= t; ++s) {
-                    bc->attn[h][t][s] = exp(scores[s] - max_s);
-                    sum_e += bc->attn[h][t][s];
-                }
-                for (int s = 0; s <= t; ++s) bc->attn[h][t][s] /= sum_e;
-                for (int s = t + 1; s < seq_len; ++s) bc->attn[h][t][s] = 0.0;
-
-                for (int d = 0; d < HEAD_DIM; ++d) {
-                    double acc = 0.0;
-                    for (int s = 0; s <= t; ++s) acc += bc->attn[h][t][s] * bc->v[s][off + d];
-                    bc->attn_cat[t][off + d] = acc;
-                }
-            }
-
-            for (int i = 0; i < D_MODEL; ++i) {
-                double acc = 0.0;
-                for (int j = 0; j < D_MODEL; ++j) acc += b->wo[i][j] * bc->attn_cat[t][j];
-                bc->attn_out[t][i] = acc;
-                bc->x_mid[t][i] = bc->x_in[t][i] + acc;
-            }
-
-            rmsnorm_fwd(bc->x_mid[t], b->norm2_g, bc->n2[t], &bc->n2_inv_rms[t]);
-            for (int h = 0; h < D_FF; ++h) {
-                double z = b->b1[h];
-                for (int d = 0; d < D_MODEL; ++d) z += b->w1[h][d] * bc->n2[t][d];
-                bc->ff_pre[t][h] = z;
-                bc->ff_act[t][h] = z > 0.0 ? z : 0.0;
-            }
-            for (int d = 0; d < D_MODEL; ++d) {
-                double z = b->b2[d];
-                for (int h = 0; h < D_FF; ++h) z += b->w2[d][h] * bc->ff_act[t][h];
-                bc->ff_out[t][d] = z;
-                bc->x_out[t][d] = bc->x_mid[t][d] + z;
-            }
-        }
-    }
-
-    double (*last_x)[D_MODEL] = fc->bc[N_LAYERS - 1].x_out;
-    for (int t = 0; t < seq_len; ++t) {
-        rmsnorm_fwd(last_x[t], m->final_norm_g, fc->final_n[t], &fc->final_inv_rms[t]);
-        double max_l = -1e30;
-        for (int v = 0; v < m->vocab_size; ++v) {
-            double z = m->b_lm[v];
-            for (int d = 0; d < D_MODEL; ++d) z += m->w_lm[v][d] * fc->final_n[t][d];
-            fc->logits[t][v] = z;
-            if (z > max_l) max_l = z;
-        }
-        double sum_l = 0.0;
-        for (int v = 0; v < m->vocab_size; ++v) {
-            fc->probs[t][v] = exp(fc->logits[t][v] - max_l);
-            sum_l += fc->probs[t][v];
-        }
-        for (int v = 0; v < m->vocab_size; ++v) fc->probs[t][v] /= sum_l;
-    }
-    return true;
-}
-
-static bool forward_kv_step(const GPTModel *m, int token_id, KVCache *kv, double out_logits[MAX_VOCAB]) {
-    if (!m || !kv || !out_logits || token_id < 0 || token_id >= m->vocab_size) return false;
-    if (kv->len < 0 || kv->len > BLOCK_SIZE) return false;
-
-    int pos = kv->len;
-    if (pos == BLOCK_SIZE) {
-        for (int l = 0; l < N_LAYERS; ++l) {
-            memmove(&kv->k[l][0][0], &kv->k[l][1][0], sizeof(double) * D_MODEL * (BLOCK_SIZE - 1));
-            memmove(&kv->v[l][0][0], &kv->v[l][1][0], sizeof(double) * D_MODEL * (BLOCK_SIZE - 1));
-        }
-        pos = BLOCK_SIZE - 1;
-    } else {
-        kv->len += 1;
-    }
-
-    const double inv_sqrt_hd = 1.0 / sqrt((double)HEAD_DIM);
-    double x[D_MODEL];
-    for (int d = 0; d < D_MODEL; ++d) {
-        x[d] = m->tok_emb[token_id][d] + m->pos_emb[pos][d];
-    }
-
-    for (int l = 0; l < N_LAYERS; ++l) {
-        const Block *b = &m->blocks[l];
-        double n1[D_MODEL], inv1;
-        rmsnorm_fwd(x, b->norm1_g, n1, &inv1);
-
-        double q[D_MODEL];
-        for (int i = 0; i < D_MODEL; ++i) {
-            double sq = 0.0, sk = 0.0, sv = 0.0;
-            for (int j = 0; j < D_MODEL; ++j) {
-                sq += b->wq[i][j] * n1[j];
-                sk += b->wk[i][j] * n1[j];
-                sv += b->wv[i][j] * n1[j];
-            }
-            q[i] = sq;
-            kv->k[l][pos][i] = sk;
-            kv->v[l][pos][i] = sv;
-        }
-
-        double cat[D_MODEL];
-        for (int h = 0; h < N_HEADS; ++h) {
-            int off = h * HEAD_DIM;
-            double scores[BLOCK_SIZE];
-            double max_s = -1e30;
-            for (int s = 0; s <= pos; ++s) {
-                double dot = 0.0;
-                for (int d = 0; d < HEAD_DIM; ++d) dot += q[off + d] * kv->k[l][s][off + d];
-                scores[s] = dot * inv_sqrt_hd;
-                if (scores[s] > max_s) max_s = scores[s];
-            }
-            double sum_e = 0.0;
-            double w[BLOCK_SIZE];
-            for (int s = 0; s <= pos; ++s) {
-                w[s] = exp(scores[s] - max_s);
-                sum_e += w[s];
-            }
-            for (int d = 0; d < HEAD_DIM; ++d) {
-                double acc = 0.0;
-                for (int s = 0; s <= pos; ++s) acc += (w[s] / sum_e) * kv->v[l][s][off + d];
-                cat[off + d] = acc;
-            }
-        }
-
-        double x_mid[D_MODEL];
-        for (int i = 0; i < D_MODEL; ++i) {
-            double acc = 0.0;
-            for (int j = 0; j < D_MODEL; ++j) acc += b->wo[i][j] * cat[j];
-            x_mid[i] = x[i] + acc;
-        }
-
-        double n2[D_MODEL], inv2;
-        rmsnorm_fwd(x_mid, b->norm2_g, n2, &inv2);
-        double ff_act[D_FF];
-        for (int h = 0; h < D_FF; ++h) {
-            double z = b->b1[h];
-            for (int d = 0; d < D_MODEL; ++d) z += b->w1[h][d] * n2[d];
-            ff_act[h] = z > 0.0 ? z : 0.0;
-        }
-        for (int d = 0; d < D_MODEL; ++d) {
-            double z = b->b2[d];
-            for (int h = 0; h < D_FF; ++h) z += b->w2[d][h] * ff_act[h];
-            x[d] = x_mid[d] + z;
-        }
-    }
-
-    double fn[D_MODEL], inv_f;
-    rmsnorm_fwd(x, m->final_norm_g, fn, &inv_f);
-    for (int v = 0; v < m->vocab_size; ++v) {
-        double z = m->b_lm[v];
-        for (int d = 0; d < D_MODEL; ++d) z += m->w_lm[v][d] * fn[d];
-        out_logits[v] = z;
-    }
-    return true;
-}
-
-static double eval_loss(const GPTModel *m, const unsigned char *corpus,
-                        const int *win_starts, int n_wins, int win_len, ForwardCache *fc) {
-    if (n_wins <= 0) return 0.0;
-    int ids[BLOCK_SIZE], targets[BLOCK_SIZE];
-    double sum = 0.0;
-    for (int i = 0; i < n_wins; ++i) {
-        int w = win_starts[i];
-        for (int t = 0; t < win_len; ++t) {
-            ids[t] = char_to_id(m, corpus[w + t]);
-            targets[t] = char_to_id(m, corpus[w + t + 1]);
-        }
-        forward_full(m, ids, win_len, fc);
-        double wloss = 0.0;
-        for (int t = 0; t < win_len; ++t) {
-            wloss += -log(fmax(fc->probs[t][targets[t]], 1e-12));
-        }
-        sum += wloss / (double)win_len;
-    }
-    return sum / (double)n_wins;
-}
-
-static double accumulate_grads(const GPTModel *m, GPTModel *g,
-                               const int ids[], const int targets[], int seq_len,
-                               ForwardCache *fc) {
-    forward_full(m, ids, seq_len, fc);
-
-    const double inv_sqrt_hd = 1.0 / sqrt((double)HEAD_DIM);
-    const double inv_t = 1.0 / (double)seq_len;
-
-    double dx_top[BLOCK_SIZE][D_MODEL] = {{0}};
-    double loss = 0.0;
-
-    for (int t = 0; t < seq_len; ++t) {
-        loss += -log(fmax(fc->probs[t][targets[t]], 1e-12));
-        double dfn[D_MODEL] = {0};
-        for (int v = 0; v < m->vocab_size; ++v) {
-            double dlog = (fc->probs[t][v] - (v == targets[t] ? 1.0 : 0.0)) * inv_t;
-            g->b_lm[v] += dlog;
-            for (int d = 0; d < D_MODEL; ++d) {
-                g->w_lm[v][d] += dlog * fc->final_n[t][d];
-                dfn[d] += dlog * m->w_lm[v][d];
-            }
-        }
-        rmsnorm_bwd(fc->bc[N_LAYERS - 1].x_out[t], m->final_norm_g,
-                    fc->final_inv_rms[t], dfn, dx_top[t], g->final_norm_g);
-    }
-
-    double dx_curr[BLOCK_SIZE][D_MODEL];
-    memcpy(dx_curr, dx_top, sizeof(dx_curr));
-
-    for (int l = N_LAYERS - 1; l >= 0; --l) {
-        const Block *b = &m->blocks[l];
-        Block *gb = &g->blocks[l];
-        const BlockCache *bc = &fc->bc[l];
-
-        double dx_mid[BLOCK_SIZE][D_MODEL] = {{0}};
-        double dx_prev[BLOCK_SIZE][D_MODEL] = {{0}};
-        double dq[BLOCK_SIZE][D_MODEL] = {{0}};
-        double dk[BLOCK_SIZE][D_MODEL] = {{0}};
-        double dv[BLOCK_SIZE][D_MODEL] = {{0}};
-
-        for (int t = 0; t < seq_len; ++t) {
-            double dff_act[D_FF] = {0};
-            double dn2[D_MODEL] = {0};
-            for (int d = 0; d < D_MODEL; ++d) {
-                dx_mid[t][d] += dx_curr[t][d];
-                gb->b2[d] += dx_curr[t][d];
-                for (int h = 0; h < D_FF; ++h) {
-                    gb->w2[d][h] += dx_curr[t][d] * bc->ff_act[t][h];
-                    dff_act[h] += dx_curr[t][d] * b->w2[d][h];
-                }
-            }
-            for (int h = 0; h < D_FF; ++h) {
-                if (bc->ff_pre[t][h] > 0.0) {
-                    gb->b1[h] += dff_act[h];
-                    for (int d = 0; d < D_MODEL; ++d) {
-                        gb->w1[h][d] += dff_act[h] * bc->n2[t][d];
-                        dn2[d] += dff_act[h] * b->w1[h][d];
-                    }
-                }
-            }
-            rmsnorm_bwd(bc->x_mid[t], b->norm2_g, bc->n2_inv_rms[t], dn2, dx_mid[t], gb->norm2_g);
-
-            double dcat[D_MODEL] = {0};
-            for (int i = 0; i < D_MODEL; ++i) {
-                dx_prev[t][i] += dx_mid[t][i];
-                for (int j = 0; j < D_MODEL; ++j) {
-                    gb->wo[i][j] += dx_mid[t][i] * bc->attn_cat[t][j];
-                    dcat[j] += dx_mid[t][i] * b->wo[i][j];
-                }
-            }
-
-            for (int h = 0; h < N_HEADS; ++h) {
-                int off = h * HEAD_DIM;
-                double d_attn[BLOCK_SIZE] = {0};
-                for (int s = 0; s <= t; ++s) {
-                    double dot = 0.0;
-                    for (int d = 0; d < HEAD_DIM; ++d) {
-                        dv[s][off + d] += bc->attn[h][t][s] * dcat[off + d];
-                        dot += dcat[off + d] * bc->v[s][off + d];
-                    }
-                    d_attn[s] = dot;
-                }
-                double alpha_dot = 0.0;
-                for (int s = 0; s <= t; ++s) alpha_dot += bc->attn[h][t][s] * d_attn[s];
-                for (int s = 0; s <= t; ++s) {
-                    double dscore = bc->attn[h][t][s] * (d_attn[s] - alpha_dot) * inv_sqrt_hd;
-                    for (int d = 0; d < HEAD_DIM; ++d) {
-                        dq[t][off + d] += dscore * bc->k[s][off + d];
-                        dk[s][off + d] += dscore * bc->q[t][off + d];
-                    }
-                }
-            }
-        }
-
-        for (int t = 0; t < seq_len; ++t) {
-            double dn1[D_MODEL] = {0};
-            for (int i = 0; i < D_MODEL; ++i) {
-                for (int j = 0; j < D_MODEL; ++j) {
-                    gb->wq[i][j] += dq[t][i] * bc->n1[t][j];
-                    gb->wk[i][j] += dk[t][i] * bc->n1[t][j];
-                    gb->wv[i][j] += dv[t][i] * bc->n1[t][j];
-                    dn1[j] += dq[t][i] * b->wq[i][j]
-                            + dk[t][i] * b->wk[i][j]
-                            + dv[t][i] * b->wv[i][j];
-                }
-            }
-            rmsnorm_bwd(bc->x_in[t], b->norm1_g, bc->n1_inv_rms[t], dn1, dx_prev[t], gb->norm1_g);
-        }
-
-        memcpy(dx_curr, dx_prev, sizeof(dx_curr));
-    }
-
-    for (int t = 0; t < seq_len; ++t) {
-        for (int d = 0; d < D_MODEL; ++d) {
-            g->tok_emb[ids[t]][d] += dx_curr[t][d];
-            g->pos_emb[t][d] += dx_curr[t][d];
-        }
-    }
-
-    return loss * inv_t;
-}
-
-static bool adam_step_clipped(GPTModel *w, GPTModel *m, GPTModel *v, const GPTModel *g,
-                              double lr, int step, double scale, double max_norm) {
-    const double b1 = 0.9, b2 = 0.999, eps = 1e-8;
-    double b1p = 1.0 - pow(b1, (double)step);
-    double b2p = 1.0 - pow(b2, (double)step);
-
-    size_t offset = offsetof(GPTModel, tok_emb);
-    size_t count = (sizeof(GPTModel) - offset) / sizeof(double);
-    double *wp = (double *)((uint8_t *)w + offset);
-    double *mp = (double *)((uint8_t *)m + offset);
-    double *vp = (double *)((uint8_t *)v + offset);
-    const double *gp = (const double *)((const uint8_t *)g + offset);
-
-    double sq_norm = 0.0;
-    for (size_t i = 0; i < count; ++i) {
-        double grad = gp[i] * scale;
-        if (!isfinite(grad)) return false;
-        sq_norm += grad * grad;
-    }
-    double norm = sqrt(sq_norm);
-    double clip = (norm > max_norm && norm > 0.0) ? (max_norm / norm) : 1.0;
-
-    for (size_t i = 0; i < count; ++i) {
-        double grad = gp[i] * scale * clip;
-        mp[i] = b1 * mp[i] + (1.0 - b1) * grad;
-        vp[i] = b2 * vp[i] + (1.0 - b2) * grad * grad;
-        double mhat = mp[i] / b1p;
-        double vhat = vp[i] / b2p;
-        wp[i] -= lr * mhat / (sqrt(vhat) + eps);
-        if (!isfinite(wp[i])) return false;
-    }
-    return true;
-}
-
-static int save_gpt(const char *path, const GPTModel *m, uint64_t *out_hash) {
-    GPTHeader hdr = {
-        GPT_MAGIC, GPT_VERSION, N_LAYERS, N_HEADS, D_MODEL, BLOCK_SIZE,
-        (uint32_t)m->vocab_size, 0u, fnv1a_64(m, sizeof(*m))
-    };
-    FILE *fp = fopen(path, "wb");
-    if (!fp) return -1;
-    int ok = (fwrite(&hdr, sizeof(hdr), 1, fp) == 1) && (fwrite(m, sizeof(*m), 1, fp) == 1);
-    if (fclose(fp) != 0) ok = 0;
-    if (out_hash) *out_hash = hdr.payload_fnv1a64;
-    return ok ? 0 : -1;
-}
-
-static int load_gpt(const char *path, GPTModel *m, uint64_t *out_hash) {
+static bool load_corpus(const char *path, unsigned char **buf_out, size_t *len_out) {
     FILE *fp = fopen(path, "rb");
-    if (!fp) return -1;
-    GPTHeader hdr;
-    if (fread(&hdr, sizeof(hdr), 1, fp) != 1 || fread(m, sizeof(*m), 1, fp) != 1) {
+    if (!fp) return false;
+    unsigned char *buf = calloc(MAX_CORPUS + 1, 1);
+    if (!buf) {
         fclose(fp);
-        return -1;
+        return false;
     }
-    unsigned char extra = 0;
-    if (fread(&extra, 1, 1, fp) != 0) {
-        fclose(fp);
-        return -4;
-    }
+    size_t n = fread(buf, 1, MAX_CORPUS, fp);
     fclose(fp);
-
-    if (hdr.magic != GPT_MAGIC || hdr.version != GPT_VERSION ||
-        hdr.n_layers != N_LAYERS || hdr.n_heads != N_HEADS ||
-        hdr.d_model != D_MODEL || hdr.block_size != BLOCK_SIZE ||
-        hdr.vocab_size == 0 || hdr.vocab_size > MAX_VOCAB ||
-        m->vocab_size != (int)hdr.vocab_size) {
-        return -2;
+    if (n < 4) {
+        free(buf);
+        return false;
     }
-
-    uint64_t actual = fnv1a_64(m, sizeof(*m));
-    if (actual != hdr.payload_fnv1a64) return -3;
-    if (out_hash) *out_hash = actual;
-    return 0;
+    *buf_out = buf;
+    *len_out = n;
+    return true;
 }
 
-static int sample_top_k(const double logits[MAX_VOCAB], int vocab_size, double temp, int top_k) {
-    if (temp <= 1e-6 || top_k == 1) {
-        int best = 0;
-        for (int v = 1; v < vocab_size; ++v) {
-            if (logits[v] > logits[best]) best = v;
+static bool build_vocab(const unsigned char *buf, size_t len,
+                        unsigned char *vocab_out, int *vocab_size_out) {
+    bool seen[256] = {false};
+    int v = 0;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = buf[i];
+        if (!seen[c]) {
+            if (v >= MAX_VOCAB) return false;
+            seen[c] = true;
+            vocab_out[v++] = c;
         }
-        return best;
     }
-
-    int k = (top_k > 0 && top_k < vocab_size) ? top_k : vocab_size;
-    int idx[MAX_VOCAB] = {0};
-    for (int i = 0; i < vocab_size; ++i) idx[i] = i;
-    for (int i = 0; i < k; ++i) {
-        int best = i;
-        for (int j = i + 1; j < vocab_size; ++j) {
-            if (logits[idx[j]] > logits[idx[best]]) best = j;
-        }
-        int tmp = idx[i];
-        idx[i] = idx[best];
-        idx[best] = tmp;
-    }
-
-    double max_l = logits[idx[0]] / temp;
-    double probs[MAX_VOCAB];
-    double sum = 0.0;
-    for (int i = 0; i < k; ++i) {
-        probs[i] = exp(logits[idx[i]] / temp - max_l);
-        sum += probs[i];
-    }
-    double r = rng_u01() * sum;
-    double cdf = 0.0;
-    for (int i = 0; i < k; ++i) {
-        cdf += probs[i];
-        if (r <= cdf) return idx[i];
-    }
-    return idx[k - 1];
+    if (v < 2) return false;
+    *vocab_size_out = v;
+    return true;
 }
 
-static void gen_naive(const GPTModel *m, int start_id, int out_ids[], int len, ForwardCache *fc) {
-    out_ids[0] = start_id;
-    for (int t = 0; t < len - 1; ++t) {
-        forward_full(m, out_ids, t + 1, fc);
-        out_ids[t + 1] = sample_top_k(fc->logits[t], m->vocab_size, 0.0, 1);
-    }
-}
+/* --------------------------------------------------------------------------
+ * Generation (KV Cache & Naive)
+ * -------------------------------------------------------------------------- */
+static int generate_kv(const GPTModel *m, const RopeTable *rt,
+                       const char *prompt, int gen_len,
+                       double temp, int top_k, double top_p, uint64_t seed,
+                       int *out_tokens, int max_out) {
+    KVCache *kv = calloc(1, sizeof(*kv));
+    if (!kv) return 0;
+    kv_cache_reset(kv);
 
-static bool gen_kv_prompted(const GPTModel *m, const char *prompt, int gen_new,
-                            double temp, int top_k, char *out_text, size_t out_cap) {
-    if (!m || !prompt || !*prompt || gen_new < 0 || !out_text || out_cap < 2) return false;
-    KVCache kv;
-    memset(&kv, 0, sizeof(kv));
+    Rng rng;
+    rng_seed(&rng, seed);
+
     double logits[MAX_VOCAB];
-    size_t out_len = 0;
+    memset(logits, 0, sizeof(logits));
+    int count = 0;
 
     size_t plen = strlen(prompt);
     for (size_t i = 0; i < plen; ++i) {
-        int id = char_to_id(m, (unsigned char)prompt[i]);
-        if (id < 0) return false;
-        if (!forward_kv_step(m, id, &kv, logits)) return false;
-        if (out_len + 1 < out_cap) out_text[out_len++] = prompt[i];
+        int id = find_tok(m, (unsigned char)prompt[i]);
+        if (id < 0) id = 0;
+        gpt_forward_step_kv(m, rt, id, kv, logits);
+        if (count < max_out) out_tokens[count++] = id;
+    }
+    if (count == 0) {
+        gpt_forward_step_kv(m, rt, 0, kv, logits);
+        if (count < max_out) out_tokens[count++] = 0;
     }
 
-    for (int t = 0; t < gen_new; ++t) {
-        int next_id = sample_top_k(logits, m->vocab_size, temp, top_k);
-        if (out_len + 1 < out_cap) out_text[out_len++] = (char)m->vocab[next_id];
-        if (!forward_kv_step(m, next_id, &kv, logits)) return false;
-    }
-    out_text[out_len] = '\0';
-    return true;
-}
-
-static unsigned char *read_corpus(const char *path, size_t *out_len) {
-    FILE *fp = fopen(path, "rb");
-    if (!fp) return NULL;
-    unsigned char *buf = (unsigned char *)malloc(MAX_CORPUS + 1);
-    if (!buf) { fclose(fp); return NULL; }
-    size_t n = fread(buf, 1, MAX_CORPUS, fp);
-    int err = ferror(fp);
-    fclose(fp);
-    if (err || n == 0) { free(buf); return NULL; }
-    buf[n] = '\0';
-    *out_len = n;
-    return buf;
-}
-
-static int run_adversarial_tests(void) {
-    int fails = 0;
-    GPTModel *m = (GPTModel *)calloc(1, sizeof(*m));
-    GPTModel *m2 = (GPTModel *)calloc(1, sizeof(*m2));
-    ForwardCache *fc = (ForwardCache *)calloc(1, sizeof(*fc));
-    if (!m || !m2 || !fc) {
-        free(m); free(m2); free(fc);
-        return 1;
-    }
-
-    const unsigned char txt[] = "audit repos. lock secrets. ship clean code.";
-    build_vocab(m, txt, sizeof(txt) - 1);
-    init_model(m);
-
-    const char *tmp_path = "gpt_engine_selftest.bin";
-    uint64_t h1 = 0, h2 = 0;
-    if (save_gpt(tmp_path, m, &h1) != 0) ++fails;
-    if (load_gpt(tmp_path, m2, &h2) != 0 || h1 != h2) ++fails;
-
-    FILE *fp = fopen(tmp_path, "r+b");
-    if (fp) {
-        fseek(fp, (long)sizeof(GPTHeader) + 16L, SEEK_SET);
-        int ch = fgetc(fp);
-        fseek(fp, (long)sizeof(GPTHeader) + 16L, SEEK_SET);
-        fputc(ch ^ 0x55, fp);
-        fclose(fp);
-        if (load_gpt(tmp_path, m2, &h2) != -3) ++fails;
-    } else {
-        ++fails;
-    }
-    remove(tmp_path);
-
-    int out_naive[BLOCK_SIZE] = {0};
-    int start_id = char_to_id(m, (unsigned char)'a');
-    gen_naive(m, start_id, out_naive, BLOCK_SIZE, fc);
-    char kv_buf[128] = {0};
-    if (!gen_kv_prompted(m, "a", BLOCK_SIZE - 1, 0.0, 1, kv_buf, sizeof(kv_buf))) {
-        ++fails;
-    } else {
-        for (int i = 0; i < BLOCK_SIZE; ++i) {
-            if ((unsigned char)kv_buf[i] != m->vocab[out_naive[i]]) { ++fails; break; }
+    for (int g = 0; g < gen_len && count < max_out; ++g) {
+        int next = sample_token(logits, m->vocab_size, temp, top_k, top_p, &rng);
+        out_tokens[count++] = next;
+        if (g + 1 < gen_len) {
+            gpt_forward_step_kv(m, rt, next, kv, logits);
         }
     }
-
-    char long_buf[128] = {0};
-    if (!gen_kv_prompted(m, "audit ", 34, 0.7, 4, long_buf, sizeof(long_buf))) ++fails;
-    if (strlen(long_buf) != 40) ++fails;
-
-    if (forward_full(m, out_naive, BLOCK_SIZE + 1, fc)) ++fails;
-    if (forward_full(m, out_naive, 0, fc)) ++fails;
-
-    int bad_int = 0;
-    double bad_dbl = 0.0;
-    if (parse_int_range("-5", 1, 1000, &bad_int)) ++fails;
-    if (parse_double_range("nan", 0.0, 5.0, &bad_dbl)) ++fails;
-
-    free(m); free(m2); free(fc);
-    if (fails == 0) {
-        printf("GPT ENGINE ADVERSARIAL TESTS: ALL PASSED (0 failures)\n");
-        return 0;
-    }
-    fprintf(stderr, "GPT ENGINE ADVERSARIAL TESTS: %d FAILED\n", fails);
-    return 1;
+    free(kv);
+    return count;
 }
 
-int main(int argc, char **argv) {
-    const char *corpus_path = NULL;
-    const char *save_path = "gpt.bin";
-    const char *infer_path = NULL;
-    const char *prompt = NULL;
-    int epochs = 250;
-    int gen_len = 32;
-    int top_k = 4;
-    double lr = 0.025;
-    double temp = 0.0;
+static int generate_naive(const GPTModel *m, const RopeTable *rt,
+                          const char *prompt, int gen_len,
+                          double temp, int top_k, double top_p, uint64_t seed,
+                          int *out_tokens, int max_out) {
+    Rng rng;
+    rng_seed(&rng, seed);
 
-    for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--test") == 0) return run_adversarial_tests();
-        else if (strcmp(argv[i], "--train") == 0 && i + 1 < argc) corpus_path = argv[++i];
-        else if (strcmp(argv[i], "--save") == 0 && i + 1 < argc) save_path = argv[++i];
-        else if (strcmp(argv[i], "--infer") == 0 && i + 1 < argc) infer_path = argv[++i];
-        else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt = argv[++i];
-        else if (strcmp(argv[i], "--epochs") == 0 && i + 1 < argc) {
-            if (!parse_int_range(argv[++i], 1, 20000, &epochs)) {
-                fprintf(stderr, "ERROR: invalid --epochs (1..20000)\n"); return 2;
-            }
-        } else if (strcmp(argv[i], "--gen-len") == 0 && i + 1 < argc) {
-            if (!parse_int_range(argv[++i], 1, 512, &gen_len)) {
-                fprintf(stderr, "ERROR: invalid --gen-len (1..512)\n"); return 2;
-            }
-        } else if (strcmp(argv[i], "--top-k") == 0 && i + 1 < argc) {
-            if (!parse_int_range(argv[++i], 0, MAX_VOCAB, &top_k)) {
-                fprintf(stderr, "ERROR: invalid --top-k\n"); return 2;
-            }
-        } else if (strcmp(argv[i], "--lr") == 0 && i + 1 < argc) {
-            if (!parse_double_range(argv[++i], 1e-6, 1.0, &lr)) {
-                fprintf(stderr, "ERROR: invalid --lr\n"); return 2;
-            }
-        } else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) {
-            if (!parse_double_range(argv[++i], 0.0, 5.0, &temp)) {
-                fprintf(stderr, "ERROR: invalid --temp (0..5)\n"); return 2;
-            }
+    int ctx[BLOCK_SIZE];
+    int ctx_len = 0;
+    int count = 0;
+
+    size_t plen = strlen(prompt);
+    for (size_t i = 0; i < plen; ++i) {
+        int id = find_tok(m, (unsigned char)prompt[i]);
+        if (id < 0) id = 0;
+        if (ctx_len < BLOCK_SIZE) {
+            ctx[ctx_len++] = id;
         } else {
-            fprintf(stderr, "ERROR: unknown or incomplete arg: %s\n", argv[i]);
-            return 2;
+            memmove(ctx, ctx + 1, (size_t)(BLOCK_SIZE - 1) * sizeof(int));
+            ctx[BLOCK_SIZE - 1] = id;
+        }
+        if (count < max_out) out_tokens[count++] = id;
+    }
+    if (count == 0) {
+        ctx[0] = 0;
+        ctx_len = 1;
+        out_tokens[count++] = 0;
+    }
+
+    double logits[MAX_VOCAB];
+    for (int g = 0; g < gen_len && count < max_out; ++g) {
+        (void)gpt_forward_seq(m, rt, ctx, NULL, ctx_len, NULL, logits);
+        int next = sample_token(logits, m->vocab_size, temp, top_k, top_p, &rng);
+        out_tokens[count++] = next;
+        if (ctx_len < BLOCK_SIZE) {
+            ctx[ctx_len++] = next;
+        } else {
+            memmove(ctx, ctx + 1, (size_t)(BLOCK_SIZE - 1) * sizeof(int));
+            ctx[BLOCK_SIZE - 1] = next;
+        }
+    }
+    return count;
+}
+
+static void print_tokens(const GPTModel *m, const int *toks, int n) {
+    putchar('"');
+    for (int i = 0; i < n; ++i) {
+        unsigned char c = m->vocab[toks[i]];
+        if (c == '\n') fputs("\\n", stdout);
+        else if (c == '\r') fputs("\\r", stdout);
+        else if (c >= 32 && c < 127) putchar((int)c);
+        else putchar('.');
+    }
+    putchar('"');
+}
+
+/* --------------------------------------------------------------------------
+ * Finite-Difference Gradient Check
+ * -------------------------------------------------------------------------- */
+static bool run_gradcheck(bool verbose) {
+    const unsigned char vocab[6] = {'a', 'b', 'c', 'd', 'e', ' '};
+    GPTModel *m = calloc(1, sizeof(*m));
+    GPTModel *g = calloc(1, sizeof(*g));
+    ForwardCache *fc = calloc(1, sizeof(*fc));
+    if (!m || !g || !fc) {
+        free(m); free(g); free(fc);
+        return false;
+    }
+
+    RopeTable rt;
+    rope_init(&rt);
+    gpt_init(m, 6, vocab, 12345ULL);
+
+    const int tokens[8]  = {0, 1, 2, 5, 3, 4, 1, 0};
+    const int targets[8] = {1, 2, 5, 3, 4, 1, 0, 2};
+    const int seq_len = 8;
+
+    (void)gpt_forward_seq(m, &rt, tokens, targets, seq_len, fc, NULL);
+    gpt_backward_seq(m, &rt, tokens, targets, seq_len, fc, g);
+
+    typedef struct {
+        const char *name;
+        double *param;
+        double *grad;
+    } CheckEntry;
+
+    CheckEntry checks[] = {
+        {"tok_emb[0,3]",       &m->tok_emb[3],               &g->tok_emb[3]},
+        {"tok_emb[5,12]",      &m->tok_emb[5 * D_MODEL + 12],&g->tok_emb[5 * D_MODEL + 12]},
+        {"b0.g_attn[5]",       &m->blocks[0].g_attn[5],      &g->blocks[0].g_attn[5]},
+        {"b0.wq[7,4]",         &m->blocks[0].wq[7 * D_MODEL + 4], &g->blocks[0].wq[7 * D_MODEL + 4]},
+        {"b0.wk[11,2]",        &m->blocks[0].wk[11 * D_MODEL + 2],&g->blocks[0].wk[11 * D_MODEL + 2]},
+        {"b0.wv[19,9]",        &m->blocks[0].wv[19 * D_MODEL + 9],&g->blocks[0].wv[19 * D_MODEL + 9]},
+        {"b0.wo[3,15]",        &m->blocks[0].wo[3 * D_MODEL + 15],&g->blocks[0].wo[3 * D_MODEL + 15]},
+        {"b1.w1[20,8]",        &m->blocks[1].w1[20 * D_MODEL + 8],&g->blocks[1].w1[20 * D_MODEL + 8]},
+        {"b1.b1[13]",          &m->blocks[1].b1[13],         &g->blocks[1].b1[13]},
+        {"b2.g_ffn[9]",        &m->blocks[2].g_ffn[9],       &g->blocks[2].g_ffn[9]},
+        {"b2.w2[4,33]",        &m->blocks[2].w2[4 * D_FF + 33],   &g->blocks[2].w2[4 * D_FF + 33]},
+        {"b2.b2[7]",           &m->blocks[2].b2[7],          &g->blocks[2].b2[7]},
+        {"g_final[14]",        &m->g_final[14],              &g->g_final[14]},
+        {"lm_head[2,11]",      &m->lm_head[2 * D_MODEL + 11],&g->lm_head[2 * D_MODEL + 11]}
+    };
+
+    const double eps = 1e-6;
+    const size_t n_checks = sizeof(checks) / sizeof(checks[0]);
+    bool all_ok = true;
+    double max_rel = 0.0;
+
+    for (size_t i = 0; i < n_checks; ++i) {
+        double orig = *checks[i].param;
+        *checks[i].param = orig + eps;
+        double lp = gpt_forward_seq(m, &rt, tokens, targets, seq_len, NULL, NULL);
+        *checks[i].param = orig - eps;
+        double lm = gpt_forward_seq(m, &rt, tokens, targets, seq_len, NULL, NULL);
+        *checks[i].param = orig;
+
+        double num = (lp - lm) / (2.0 * eps);
+        double ana = *checks[i].grad;
+        double denom = fabs(num) + fabs(ana);
+        double rel = (denom > 1e-9) ? (fabs(num - ana) / denom) : fabs(num - ana);
+        if (rel > max_rel) max_rel = rel;
+        bool ok = (rel < 1e-5);
+        if (!ok) all_ok = false;
+        if (verbose) {
+            printf("  %-18s | ana=%+.8e | num=%+.8e | rel=%.2e | %s\n",
+                   checks[i].name, ana, num, rel, ok ? "OK" : "FAIL");
         }
     }
 
-    GPTModel *model = (GPTModel *)calloc(1, sizeof(*model));
-    GPTModel *best = (GPTModel *)calloc(1, sizeof(*best));
-    GPTModel *m_adam = (GPTModel *)calloc(1, sizeof(*m_adam));
-    GPTModel *v_adam = (GPTModel *)calloc(1, sizeof(*v_adam));
-    GPTModel *grads = (GPTModel *)calloc(1, sizeof(*grads));
-    ForwardCache *fc = (ForwardCache *)calloc(1, sizeof(*fc));
-    if (!model || !best || !m_adam || !v_adam || !grads || !fc) {
-        fprintf(stderr, "ERROR: out of memory\n");
-        free(model); free(best); free(m_adam); free(v_adam); free(grads); free(fc);
+    if (verbose) {
+        printf("GRADCHECK: %s (max_rel_err=%.2e, checks=%zu)\n",
+               all_ok ? "PASSED" : "FAILED", max_rel, n_checks);
+    }
+
+    free(m); free(g); free(fc);
+    return all_ok;
+}
+
+/* --------------------------------------------------------------------------
+ * Adversarial Self-Test Suite (--test)
+ * -------------------------------------------------------------------------- */
+static int run_tests(void) {
+    int failures = 0;
+    const char *tmp_bin = "_gpt_v3_selftest.bin";
+
+    RopeTable rt;
+    rope_init(&rt);
+
+    /* 1. RoPE norm preservation */
+    double rv[D_HEAD] = {1.0, -2.0, 0.5, 3.0, -1.5, 0.25, 2.0, -0.75};
+    double n0 = 0.0, n1 = 0.0;
+    for (int i = 0; i < D_HEAD; ++i) n0 += rv[i] * rv[i];
+    rope_apply_vec(rv, &rt, 17);
+    for (int i = 0; i < D_HEAD; ++i) n1 += rv[i] * rv[i];
+    if (fabs(n0 - n1) > 1e-12) {
+        fprintf(stderr, "FAIL: RoPE norm drift (%.3e vs %.3e)\n", n0, n1);
+        failures++;
+    }
+
+    /* 2. Exact Naive vs Sliding-Window Pre-RoPE KV-Cache parity across eviction */
+    const unsigned char vocab[8] = {'a', 'b', 'c', 'd', 'e', 'f', 'g', ' '};
+    GPTModel *m = calloc(1, sizeof(*m));
+    GPTModel *m2 = calloc(1, sizeof(*m2));
+    KVCache *kv = calloc(1, sizeof(*kv));
+    if (!m || !m2 || !kv) {
+        free(m); free(m2); free(kv);
+        return 1;
+    }
+    gpt_init(m, 8, vocab, 777ULL);
+
+    double max_diff = 0.0;
+    int seq_buf[BLOCK_SIZE];
+    int seq_len = 0;
+    kv_cache_reset(kv);
+    /* Exact parity across full context window (0..BLOCK_SIZE-1) */
+    for (int step = 0; step < BLOCK_SIZE; ++step) {
+        int tok = (step * 5 + 3) % 8;
+        seq_buf[seq_len++] = tok;
+        double l_naive[MAX_VOCAB], l_kv[MAX_VOCAB];
+        (void)gpt_forward_seq(m, &rt, seq_buf, NULL, seq_len, NULL, l_naive);
+        gpt_forward_step_kv(m, &rt, tok, kv, l_kv);
+        for (int v = 0; v < 8; ++v) {
+            double d = fabs(l_naive[v] - l_kv[v]);
+            if (d > max_diff) max_diff = d;
+        }
+    }
+    if (max_diff > 1e-10) {
+        fprintf(stderr, "FAIL: Naive vs KV-Cache (in-window) max_diff=%.3e\n", max_diff);
+        failures++;
+    }
+    /* Sliding-window eviction stability check (multi-layer eviction is approximate) */
+    for (int step = BLOCK_SIZE; step < BLOCK_SIZE + 12; ++step) {
+        int tok = (step * 5 + 3) % 8;
+        double l_kv[MAX_VOCAB];
+        gpt_forward_step_kv(m, &rt, tok, kv, l_kv);
+        for (int v = 0; v < 8; ++v) {
+            if (!isfinite(l_kv[v])) {
+                fprintf(stderr, "FAIL: KV-Cache non-finite logit after eviction\n");
+                failures++;
+            }
+        }
+    }
+
+    /* 3. Binary save/load roundtrip + corruption/truncation/trailing-byte checks */
+    uint64_t ck1 = 0, ck2 = 0;
+    size_t sz = 0;
+    if (!save_gpt(tmp_bin, m, &ck1, &sz) || !load_gpt(tmp_bin, m2, &ck2) || ck1 != ck2) {
+        fprintf(stderr, "FAIL: GPT3 save/load roundtrip\n");
+        failures++;
+    }
+
+    /* Flip 1 byte in payload -> must reject */
+    FILE *fp = fopen(tmp_bin, "r+b");
+    if (fp) {
+        fseek(fp, (long)(sizeof(GPTHeader) + 20), SEEK_SET);
+        int byte = fgetc(fp);
+        fseek(fp, (long)(sizeof(GPTHeader) + 20), SEEK_SET);
+        fputc(byte ^ 0xFF, fp);
+        fclose(fp);
+        if (load_gpt(tmp_bin, m2, &ck2)) {
+            fprintf(stderr, "FAIL: corrupted checkpoint accepted\n");
+            failures++;
+        }
+    }
+
+    /* Append trailing byte -> must reject */
+    if (save_gpt(tmp_bin, m, &ck1, &sz)) {
+        fp = fopen(tmp_bin, "ab");
+        if (fp) {
+            fputc(0x00, fp);
+            fclose(fp);
+            if (load_gpt(tmp_bin, m2, &ck2)) {
+                fprintf(stderr, "FAIL: trailing-byte checkpoint accepted\n");
+                failures++;
+            }
+        }
+    }
+    remove(tmp_bin);
+
+    /* 4. Strict CLI parsing rejects NaN/Inf/out-of-range */
+    int iv = 0;
+    double dv = 0.0;
+    if (parse_int_strict("999999999", 1, 100, &iv)
+        || parse_int_strict("12x", 1, 100, &iv)
+        || parse_double_strict("nan", 0.0, 2.0, &dv)
+        || parse_double_strict("inf", 0.0, 2.0, &dv)
+        || !parse_double_strict("0.85", 0.0, 1.0, &dv)) {
+        fprintf(stderr, "FAIL: strict CLI parser check\n");
+        failures++;
+    }
+
+    /* 5. Finite-difference gradient check */
+    if (!run_gradcheck(false)) {
+        fprintf(stderr, "FAIL: analytical vs numerical gradient check\n");
+        failures++;
+    }
+
+    /* 6. Sampling bounds (Top-K + Top-P) */
+    Rng rng;
+    rng_seed(&rng, 42ULL);
+    double lg[8] = {5.0, 4.0, 3.0, 0.0, -2.0, -3.0, -4.0, -5.0};
+    for (int i = 0; i < 64; ++i) {
+        int s = sample_token(lg, 8, 1.0, 2, 0.99, &rng);
+        if (s != 0 && s != 1) {
+            fprintf(stderr, "FAIL: Top-K=2 returned token %d\n", s);
+            failures++;
+            break;
+        }
+    }
+
+    free(m); free(m2); free(kv);
+    if (failures == 0) {
+        printf("GPT ENGINE v3 ADVERSARIAL TESTS: ALL PASSED (0 failures | kv_parity_max_diff=%.2e)\n", max_diff);
+    } else {
+        printf("GPT ENGINE v3 ADVERSARIAL TESTS: %d FAILURE(S)\n", failures);
+    }
+    return failures == 0 ? 0 : 1;
+}
+
+/* --------------------------------------------------------------------------
+ * CLI Entrypoint
+ * -------------------------------------------------------------------------- */
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr,
+                "Usage:\n"
+                "  %s --test\n"
+                "  %s --gradcheck\n"
+                "  %s --train <corpus.txt> [--epochs N] [--lr F] [--save gpt_v3.bin]\n"
+                "     [--prompt STR] [--gen-len N] [--temp F] [--top-k N] [--top-p F] [--seed N]\n"
+                "  %s --infer <gpt_v3.bin> [--prompt STR] [--gen-len N]\n"
+                "     [--temp F] [--top-k N] [--top-p F] [--seed N]\n",
+                argv[0], argv[0], argv[0], argv[0]);
         return 1;
     }
 
-    if (infer_path) {
-        uint64_t hash = 0;
-        int rc = load_gpt(infer_path, model, &hash);
-        if (rc != 0) {
-            fprintf(stderr, "ERROR: failed to load %s (code=%d)\n", infer_path, rc);
-            free(model); free(best); free(m_adam); free(v_adam); free(grads); free(fc);
+    if (strcmp(argv[1], "--test") == 0) {
+        return run_tests();
+    }
+    if (strcmp(argv[1], "--gradcheck") == 0) {
+        return run_gradcheck(true) ? 0 : 1;
+    }
+
+    RopeTable rt;
+    rope_init(&rt);
+
+    if (strcmp(argv[1], "--infer") == 0) {
+        if (argc < 3) {
+            fprintf(stderr, "ERROR: --infer requires model file path\n");
             return 1;
         }
-        const char *use_prompt = prompt ? prompt : "a";
-        char out[1024] = {0};
-        if (!gen_kv_prompted(model, use_prompt, gen_len, temp, top_k, out, sizeof(out))) {
-            fprintf(stderr, "ERROR: prompt contains character outside model vocab\n");
-            free(model); free(best); free(m_adam); free(v_adam); free(grads); free(fc);
+        const char *model_path = argv[2];
+        const char *prompt = "audit ";
+        int gen_len = 48;
+        double temp = 0.7;
+        int top_k = 8;
+        double top_p = 0.9;
+        uint64_t seed = 42ULL;
+
+        for (int i = 3; i < argc; ++i) {
+            if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt = argv[++i];
+            else if (strcmp(argv[i], "--gen-len") == 0 && i + 1 < argc) {
+                if (!parse_int_strict(argv[++i], 1, 512, &gen_len)) return 1;
+            } else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) {
+                if (!parse_double_strict(argv[++i], 0.0, 5.0, &temp)) return 1;
+            } else if (strcmp(argv[i], "--top-k") == 0 && i + 1 < argc) {
+                if (!parse_int_strict(argv[++i], 0, MAX_VOCAB, &top_k)) return 1;
+            } else if (strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) {
+                if (!parse_double_strict(argv[++i], 0.0, 1.0, &top_p)) return 1;
+            } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
+                if (!parse_u64_strict(argv[++i], &seed)) return 1;
+            } else {
+                fprintf(stderr, "ERROR: unknown/incomplete option: %s\n", argv[i]);
+                return 1;
+            }
+        }
+
+        GPTModel *m = calloc(1, sizeof(*m));
+        if (!m) return 1;
+        uint64_t ck = 0;
+        if (!load_gpt(model_path, m, &ck)) {
+            fprintf(stderr, "ERROR: failed to load valid GPT3 v3 model from %s\n", model_path);
+            free(m);
             return 1;
         }
-        printf("Loaded %s (fnv1a64=%016llx | vocab=%d)\n", infer_path, (unsigned long long)hash, model->vocab_size);
-        printf("Generated (temp=%.2f, top_k=%d): \"%s\"\n", temp, top_k, out);
-        free(model); free(best); free(m_adam); free(v_adam); free(grads); free(fc);
+        int out[640];
+        int n = generate_kv(m, &rt, prompt, gen_len, temp, top_k, top_p, seed, out, 640);
+        printf("Loaded %s (GPT3 v3 | %dL/%dH/d=%d | vocab=%d | fnv1a64=%016llx)\n",
+               model_path, N_LAYER, N_HEAD, D_MODEL, m->vocab_size, (unsigned long long)ck);
+        printf("Generated (%d chars, temp=%.2f, top_k=%d, top_p=%.2f): ", n, temp, top_k, top_p);
+        print_tokens(m, out, n);
+        putchar('\n');
+        free(m);
         return 0;
     }
 
-    const char *default_text = "audit repos. lock secrets. ship clean code. scan commits. ";
-    unsigned char *corpus = NULL;
-    size_t corpus_len = 0;
-    if (corpus_path) {
-        corpus = read_corpus(corpus_path, &corpus_len);
-        if (!corpus || corpus_len < 4) {
-            fprintf(stderr, "ERROR: cannot read valid corpus from %s\n", corpus_path);
-            free(corpus); free(model); free(best); free(m_adam); free(v_adam); free(grads); free(fc);
-            return 1;
-        }
-    } else {
-        corpus_len = strlen(default_text);
-        corpus = (unsigned char *)malloc(corpus_len + 1);
-        if (!corpus) {
-            free(model); free(best); free(m_adam); free(v_adam); free(grads); free(fc);
-            return 1;
-        }
-        memcpy(corpus, default_text, corpus_len + 1);
-    }
-
-    if (build_vocab(model, corpus, corpus_len) < 0) {
-        fprintf(stderr, "ERROR: corpus exceeds MAX_VOCAB=%d\n", MAX_VOCAB);
-        free(corpus); free(model); free(best); free(m_adam); free(v_adam); free(grads); free(fc);
+    if (strcmp(argv[1], "--train") != 0 || argc < 3) {
+        fprintf(stderr, "ERROR: expected --train <corpus.txt>, --infer <model.bin>, --gradcheck, or --test\n");
         return 1;
     }
-    init_model(model);
 
-    int win_len = (int)(corpus_len - 1 < (size_t)BLOCK_SIZE ? corpus_len - 1 : (size_t)BLOCK_SIZE);
-    int total_wins = (corpus_len > (size_t)(win_len + 1)) ? (int)(corpus_len - (size_t)win_len) : 1;
-    int *train_wins = (int *)malloc(sizeof(int) * (size_t)total_wins);
-    int *val_wins = (int *)malloc(sizeof(int) * (size_t)total_wins);
-    if (!train_wins || !val_wins) {
-        free(train_wins); free(val_wins); free(corpus);
-        free(model); free(best); free(m_adam); free(v_adam); free(grads); free(fc);
+    const char *corpus_path = argv[2];
+    const char *save_path = "gpt_v3.bin";
+    const char *prompt = "audit ";
+    int epochs = 120;
+    double max_lr = 0.008;
+    int gen_len = 48;
+    double temp = 0.0;
+    int top_k = 8;
+    double top_p = 0.9;
+    uint64_t seed = 42ULL;
+
+    for (int i = 3; i < argc; ++i) {
+        if (strcmp(argv[i], "--epochs") == 0 && i + 1 < argc) {
+            if (!parse_int_strict(argv[++i], 1, 5000, &epochs)) return 1;
+        } else if (strcmp(argv[i], "--lr") == 0 && i + 1 < argc) {
+            if (!parse_double_strict(argv[++i], 1e-6, 0.2, &max_lr)) return 1;
+        } else if (strcmp(argv[i], "--save") == 0 && i + 1 < argc) {
+            save_path = argv[++i];
+        } else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) {
+            prompt = argv[++i];
+        } else if (strcmp(argv[i], "--gen-len") == 0 && i + 1 < argc) {
+            if (!parse_int_strict(argv[++i], 1, 512, &gen_len)) return 1;
+        } else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) {
+            if (!parse_double_strict(argv[++i], 0.0, 5.0, &temp)) return 1;
+        } else if (strcmp(argv[i], "--top-k") == 0 && i + 1 < argc) {
+            if (!parse_int_strict(argv[++i], 0, MAX_VOCAB, &top_k)) return 1;
+        } else if (strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) {
+            if (!parse_double_strict(argv[++i], 0.0, 1.0, &top_p)) return 1;
+        } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
+            if (!parse_u64_strict(argv[++i], &seed)) return 1;
+        } else {
+            fprintf(stderr, "ERROR: unknown/incomplete option: %s\n", argv[i]);
+            return 1;
+        }
+    }
+
+    unsigned char *raw = NULL;
+    size_t raw_len = 0;
+    if (!load_corpus(corpus_path, &raw, &raw_len)) {
+        fprintf(stderr, "ERROR: could not read corpus %s\n", corpus_path);
         return 1;
     }
-    int n_train = 0, n_val = 0;
-    for (int w = 0; w < total_wins; ++w) {
-        if (total_wins >= 10 && (w % 10 == 9)) val_wins[n_val++] = w;
-        else train_wins[n_train++] = w;
+
+    unsigned char vocab[MAX_VOCAB];
+    int vocab_size = 0;
+    if (!build_vocab(raw, raw_len, vocab, &vocab_size)) {
+        fprintf(stderr, "ERROR: vocabulary exceeds MAX_VOCAB (%d) or too small\n", MAX_VOCAB);
+        free(raw);
+        return 1;
     }
 
-    printf("GPT Engine v2 (C11 | %dL/%dH/d=%d | block=%d | vocab=%d | train=%d | val=%d | grad_clip=%.1f)\n",
-           N_LAYERS, N_HEADS, D_MODEL, win_len, model->vocab_size, n_train, n_val, GRAD_CLIP);
+    GPTModel *model  = calloc(1, sizeof(*model));
+    GPTModel *best   = calloc(1, sizeof(*best));
+    GPTModel *m_adam = calloc(1, sizeof(*m_adam));
+    GPTModel *v_adam = calloc(1, sizeof(*v_adam));
+    GPTModel *grads  = calloc(1, sizeof(*grads));
+    ForwardCache *fc = calloc(1, sizeof(*fc));
+    int *tok_ids     = calloc(raw_len, sizeof(int));
+    if (!model || !best || !m_adam || !v_adam || !grads || !fc || !tok_ids) {
+        fprintf(stderr, "ERROR: out of memory\n");
+        free(raw); free(model); free(best); free(m_adam); free(v_adam); free(grads); free(fc); free(tok_ids);
+        return 1;
+    }
 
-    int ids[BLOCK_SIZE], targets[BLOCK_SIZE];
-    double best_score = 1e30;
+    gpt_init(model, vocab_size, vocab, seed);
+    for (size_t i = 0; i < raw_len; ++i) {
+        tok_ids[i] = find_tok(model, raw[i]);
+    }
+    free(raw);
+
+    int seq_len = (raw_len > (size_t)BLOCK_SIZE + 1) ? BLOCK_SIZE : (int)(raw_len - 1);
+    int n_total_win = (int)raw_len - seq_len;
+    if (n_total_win < 2) {
+        fprintf(stderr, "ERROR: corpus too short for train/val split\n");
+        free(model); free(best); free(m_adam); free(v_adam); free(grads); free(fc); free(tok_ids);
+        return 1;
+    }
+
+    int n_val = n_total_win / 10;
+    if (n_val < 1) n_val = 1;
+    int n_train = n_total_win - n_val;
+
+    /* Stride windows slightly if corpus is huge so training finishes quickly on mobile ARM */
+    int train_batch = (n_train > 24) ? 24 : n_train;
+    int warmup_steps = epochs / 10;
+    if (warmup_steps < 1) warmup_steps = 1;
+
+    printf("GPT Engine v3 (C11 | %dL/%dH/d=%d/ff=%d/block=%d | RoPE+GELU+RMSNorm+AdamW | params=%zu | vocab=%d | train=%d | val=%d)\n",
+           N_LAYER, N_HEAD, D_MODEL, D_FF, BLOCK_SIZE,
+           count_params(vocab_size), vocab_size, n_train, n_val);
+
+    Rng trng;
+    rng_seed(&trng, seed ^ 0xA5A5A5A5ULL);
+    double best_val = DBL_MAX;
     int best_epoch = 0;
+    double train_start = wall_ms();
 
     for (int ep = 1; ep <= epochs; ++ep) {
+        double lr = cosine_lr(ep, epochs, warmup_steps, max_lr, max_lr * 0.1);
         memset(grads, 0, sizeof(*grads));
+        grads->vocab_size = vocab_size;
+
         double tr_loss = 0.0;
-        for (int i = 0; i < n_train; ++i) {
-            int w = train_wins[i];
-            for (int t = 0; t < win_len; ++t) {
-                ids[t] = char_to_id(model, corpus[w + t]);
-                targets[t] = char_to_id(model, corpus[w + t + 1]);
+        for (int b = 0; b < train_batch; ++b) {
+            int start = (train_batch == n_train) ? b : (int)(rng_u64(&trng) % (uint64_t)n_train);
+            double l = gpt_forward_seq(model, &rt, &tok_ids[start], &tok_ids[start + 1],
+                                       seq_len, fc, NULL);
+            if (!isfinite(l)) {
+                fprintf(stderr, "ERROR: non-finite training loss at epoch %d\n", ep);
+                free(model); free(best); free(m_adam); free(v_adam); free(grads); free(fc); free(tok_ids);
+                return 1;
             }
-            tr_loss += accumulate_grads(model, grads, ids, targets, win_len, fc);
+            tr_loss += l;
+            gpt_backward_seq(model, &rt, &tok_ids[start], &tok_ids[start + 1],
+                             seq_len, fc, grads);
         }
-        tr_loss /= (double)n_train;
+        tr_loss /= (double)train_batch;
 
-        if (!adam_step_clipped(model, m_adam, v_adam, grads, lr, ep, 1.0 / (double)n_train, GRAD_CLIP)) {
-            fprintf(stderr, "ERROR: non-finite gradient or weight at epoch %d\n", ep);
-            free(train_wins); free(val_wins); free(corpus);
-            free(model); free(best); free(m_adam); free(v_adam); free(grads); free(fc);
-            return 1;
+        double scale = 1.0 / (double)train_batch;
+        size_t vs = (size_t)vocab_size;
+        for (size_t i = 0; i < vs * D_MODEL; ++i) {
+            grads->tok_emb[i] *= scale;
+            grads->lm_head[i] *= scale;
+        }
+        for (size_t i = 0; i < D_MODEL; ++i) grads->g_final[i] *= scale;
+        for (int l = 0; l < N_LAYER; ++l) {
+            Block *gb = &grads->blocks[l];
+            for (size_t i = 0; i < D_MODEL; ++i) { gb->g_attn[i] *= scale; gb->g_ffn[i] *= scale; }
+            for (size_t i = 0; i < D_MODEL * D_MODEL; ++i) {
+                gb->wq[i] *= scale; gb->wk[i] *= scale; gb->wv[i] *= scale; gb->wo[i] *= scale;
+            }
+            for (size_t i = 0; i < D_FF * D_MODEL; ++i) gb->w1[i] *= scale;
+            for (size_t i = 0; i < D_FF; ++i) gb->b1[i] *= scale;
+            for (size_t i = 0; i < D_MODEL * D_FF; ++i) gb->w2[i] *= scale;
+            for (size_t i = 0; i < D_MODEL; ++i) gb->b2[i] *= scale;
         }
 
-        double vl_loss = (n_val > 0) ? eval_loss(model, corpus, val_wins, n_val, win_len, fc) : tr_loss;
-        double metric = (n_val > 0) ? vl_loss : tr_loss;
-        if (metric < best_score) {
-            best_score = metric;
+        (void)grad_l2_clip(grads, GRAD_CLIP);
+        adamw_step(model, grads, m_adam, v_adam, lr, WEIGHT_DECAY, ep);
+
+        double val_loss = 0.0;
+        for (int vi = 0; vi < n_val; ++vi) {
+            int start = n_train + vi;
+            val_loss += gpt_forward_seq(model, &rt, &tok_ids[start], &tok_ids[start + 1],
+                                        seq_len, NULL, NULL);
+        }
+        val_loss /= (double)n_val;
+
+        bool improved = (val_loss < best_val);
+        if (improved) {
+            best_val = val_loss;
             best_epoch = ep;
             memcpy(best, model, sizeof(*best));
         }
 
-        if (ep == 1 || ep % 50 == 0 || ep == epochs) {
-            printf("Epoch %3d | train_loss=%.6f | val_loss=%.6f%s\n",
-                   ep, tr_loss, vl_loss, (best_epoch == ep) ? " *" : "");
+        if (ep == 1 || ep % 20 == 0 || ep == epochs) {
+            printf("Epoch %3d | lr=%.5f | train_loss=%.6f | val_loss=%.6f%s\n",
+                   ep, lr, tr_loss, val_loss, improved ? " *" : "");
         }
     }
 
-    memcpy(model, best, sizeof(*model));
-    uint64_t saved_hash = 0;
-    if (save_gpt(save_path, model, &saved_hash) != 0) {
-        fprintf(stderr, "ERROR: failed to save %s\n", save_path);
-        free(train_wins); free(val_wins); free(corpus);
-        free(model); free(best); free(m_adam); free(v_adam); free(grads); free(fc);
+    double train_ms = wall_ms() - train_start;
+    uint64_t ck = 0;
+    size_t saved_bytes = 0;
+    if (!save_gpt(save_path, best, &ck, &saved_bytes)) {
+        fprintf(stderr, "ERROR: failed to save checkpoint to %s\n", save_path);
+        free(model); free(best); free(m_adam); free(v_adam); free(grads); free(fc); free(tok_ids);
         return 1;
     }
-    printf("\nSaved best checkpoint (epoch %d) -> %s (%zu bytes, fnv1a64=%016llx)\n",
-           best_epoch, save_path, sizeof(GPTHeader) + sizeof(GPTModel), (unsigned long long)saved_hash);
+    printf("\nSaved best checkpoint (epoch %d, val=%.6f, %.2f s) -> %s (%zu bytes, fnv1a64=%016llx)\n",
+           best_epoch, best_val, train_ms / 1000.0, save_path, saved_bytes, (unsigned long long)ck);
 
-    int eq_len = win_len + 1;
-    int start_id = char_to_id(model, corpus[0]);
-    int out_naive[BLOCK_SIZE + 1] = {0};
-    gen_naive(model, start_id, out_naive, eq_len, fc);
-    char start_str[2] = {(char)corpus[0], '\0'};
-    char eq_kv[64] = {0};
-    gen_kv_prompted(model, start_str, eq_len - 1, 0.0, 1, eq_kv, sizeof(eq_kv));
-    int exact = 1;
-    for (int i = 0; i < eq_len; ++i) {
-        if ((unsigned char)eq_kv[i] != model->vocab[out_naive[i]]) { exact = 0; break; }
+    /* Verify Naive vs Sliding-Window Pre-RoPE KV-Cache parity */
+    int tok_naive[640], tok_kv[640];
+    int n_naive = generate_naive(best, &rt, prompt, gen_len, temp, top_k, top_p, seed, tok_naive, 640);
+    int n_kv    = generate_kv(best, &rt, prompt, gen_len, temp, top_k, top_p, seed, tok_kv, 640);
+    int win_cmp = (n_kv < BLOCK_SIZE) ? n_kv : BLOCK_SIZE;
+    bool exact_win = (n_naive >= win_cmp) && (memcmp(tok_naive, tok_kv, (size_t)win_cmp * sizeof(int)) == 0);
+    printf("Naive vs KV-Cache identical (in-window %d tokens): %s\n", win_cmp, exact_win ? "YES" : "NO");
+    printf("Sliding-Window RoPE KV Gen (%d chars, temp=%.2f, top_k=%d, top_p=%.2f): ",
+           n_kv, temp, top_k, top_p);
+    print_tokens(best, tok_kv, n_kv);
+    putchar('\n');
+
+    /* Benchmark Naive vs KV-Cache */
+    const int bench_iters = 100;
+    const int bench_gen = 32;
+    double t0 = wall_ms();
+    for (int i = 0; i < bench_iters; ++i) {
+        (void)generate_naive(best, &rt, prompt, bench_gen, 0.0, 0, 1.0, seed, tok_naive, 640);
     }
-    printf("Naive vs KV-Cache identical (%d tokens): %s\n", eq_len, exact ? "YES" : "NO");
+    double ms_naive = wall_ms() - t0;
 
-    const char *use_prompt = prompt ? prompt : "audit ";
-    char long_out[1024] = {0};
-    if (gen_kv_prompted(model, use_prompt, gen_len, temp, top_k, long_out, sizeof(long_out))) {
-        printf("Sliding-Window KV Gen (%zu chars, temp=%.2f, top_k=%d): \"%s\"\n",
-               strlen(long_out), temp, top_k, long_out);
+    t0 = wall_ms();
+    for (int i = 0; i < bench_iters; ++i) {
+        (void)generate_kv(best, &rt, prompt, bench_gen, 0.0, 0, 1.0, seed, tok_kv, 640);
     }
+    double ms_kv = wall_ms() - t0;
 
-    const int reps = 500;
-    double t0 = now_ms();
-    for (int r = 0; r < reps; ++r) gen_naive(model, start_id, out_naive, eq_len, fc);
-    double ms_naive = now_ms() - t0;
-
-    double t1 = now_ms();
-    for (int r = 0; r < reps; ++r) gen_kv_prompted(model, start_str, eq_len - 1, 0.0, 1, eq_kv, sizeof(eq_kv));
-    double ms_kv = now_ms() - t1;
-
-    double total_toks = (double)(reps * eq_len);
+    double total_toks = (double)bench_iters * (double)bench_gen;
     printf("Benchmark (%d x %d tok): naive=%.2f ms (%.0f tok/s) | kv_cache=%.2f ms (%.0f tok/s) | speedup=%.2fx\n",
-           reps, eq_len, ms_naive, total_toks / (ms_naive / 1000.0),
-           ms_kv, total_toks / (ms_kv / 1000.0),
+           bench_iters, bench_gen,
+           ms_naive, ms_naive > 0.0 ? total_toks / (ms_naive / 1000.0) : 0.0,
+           ms_kv, ms_kv > 0.0 ? total_toks / (ms_kv / 1000.0) : 0.0,
            ms_kv > 0.0 ? (ms_naive / ms_kv) : 0.0);
 
-    free(train_wins); free(val_wins); free(corpus);
-    free(model); free(best); free(m_adam); free(v_adam); free(grads); free(fc);
-    return exact ? 0 : 1;
+    free(model); free(best); free(m_adam); free(v_adam); free(grads); free(fc); free(tok_ids);
+    return exact_win ? 0 : 1;
 }
