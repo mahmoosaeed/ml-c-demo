@@ -60,3 +60,12 @@ Single-file pure C11 autoregressive Transformer engine (`gpt_engine.c`, stdlib +
 | Generation benchmark (`100 x 32 tok`) | `naive=1470.10 ms (2,177 tok/s)` vs `kv_cache=88.15 ms (36,304 tok/s)` (**`16.68x` speedup**) |
 
 > *Engineering note:* `gpt_engine.c` is an auditable, zero-dependency C11 research/educational engine (27.2K parameters), not a replacement for production multi-billion-parameter LLMs. Sliding-window KV eviction past `block_size=32` is approximate across multiple RoPE layers and verified for finite stability.
+
+## Hardening Update: v3.1 (`7cecfb6`)
+
+Adversarial hardening applied to `gpt_engine.c` (compiled cleanly with 15 strict Clang flags on Termux ARM64, zero warnings):
+
+- **Checkpoint validation**: Rejects `NaN`/`Inf` weights and duplicate vocabulary entries in `save_gpt` and `load_gpt`, even when the file checksum is valid.
+- **Bounds & numeric guards**: Added `NULL` and `max_out <= 0` guards in `generate_kv` and `generate_naive`; hardened `softmax_vec` (`n <= 0` and non-finite sum fallback) and `sample_token` (non-finite/zero cumulative guard).
+- **Strict CLI & I/O checks**: Rejects leading whitespace in `parse_*_strict` and `+/-` in `parse_u64_strict`; added `fflush(fp)` before `ftell(fp)` and `feof`/`ferror` trailing-byte and `load_corpus` error checks.
+- **Verified gates (Termux ARM64 Clang `-O2`)**: `--test` passed (`kv_parity_max_diff=0.00e+00`), `--gradcheck` passed (`max_rel_err=1.00e-07`, 14 checks), `preflight_ok: true` (`19` files, `0` findings).
